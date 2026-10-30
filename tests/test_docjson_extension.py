@@ -16,13 +16,13 @@ Tier 2 -- @workflow(purpose=...):
 
 from __future__ import annotations
 
-import json
 import subprocess
 from pathlib import Path
 
 import pytest
 from axiom_annotations import Step, workflow
 
+from axiom_graph.index.doc_content import read_doc_json
 from axiom_graph.docjson.api import axiom_graph_read_doc, axiom_graph_update_section
 from axiom_graph.index import db
 from axiom_graph.index.paths import db_path as _db_path
@@ -177,7 +177,7 @@ def test_git_mv_to_docjson_keeps_the_document_identity(tmp_path):
     assert "Edited intro." in axiom_graph_read_doc(str(root), DOC_ID)
     result = axiom_graph_update_section(str(root), f"{DOC_ID}::body", content="Body after conversion.")
     assert "Updated" in result, result
-    on_disk = json.loads((root / "docs" / "guide" / "spec.docjson").read_text(encoding="utf-8"))
+    on_disk = read_doc_json((root / "docs" / "guide" / "spec.docjson"))
     assert on_disk["sections"][1]["content"] == "Body after conversion."
     assert not (root / "docs" / "guide" / "spec.json").exists()
 
@@ -230,7 +230,7 @@ def test_write_doc_picks_the_extension_and_never_creates_a_sibling(tmp_path):
     over = axiom_graph_write_doc(str(root), {"id": "legacy", "title": "Legacy", "sections": sections})
     assert "Wrote docs/legacy.json" in over, over
     assert not (root / "docs" / "legacy.docjson").exists()
-    assert json.loads((root / "docs" / "legacy.json").read_text(encoding="utf-8"))["sections"] == sections
+    assert read_doc_json((root / "docs" / "legacy.json"))["sections"] == sections
 
     json_only = tmp_path / "json-only"
     doc_trees.write_toml(json_only, ["docs"], extra='docs_extensions = [".json"]\n')

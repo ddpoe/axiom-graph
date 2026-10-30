@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from axiom_annotations import workflow
+from axiom_annotations import Step, workflow
 from click.testing import CliRunner
 
 from axiom_graph.index import db
@@ -76,7 +76,7 @@ def test_symmetric_prefix_match(db_path: Path):
     _row(db_path, "p::junk", "INITIAL", _ts(0), git_sha="")
     _row(db_path, "p::junk", "INITIAL", _ts(0), git_sha="ab")
     _row(db_path, "p::m::f", "INITIAL", _ts(1), git_sha=FULL_B)
-    _row(db_path, "p::m::f", "CHECKPOINT", _ts(5), git_sha=FULL_A[:12])
+    db.insert_checkpoint(db_path, FULL_A[:12], created_at=_ts(5))
 
     res = db.resolve_since_cutoff(db_path, since_sha=FULL_A)
     assert (res.source, res.cutoff, res.sha) == (db.SOURCE_CHECKPOINT, _ts(5), FULL_A[:12])
@@ -120,6 +120,8 @@ def test_checkpoint_stores_full_sha(git_project: Path, git_db_path: Path):
 
     runner = CliRunner()
     assert runner.invoke(main, ["history", "checkpoint", str(git_project)]).exit_code == 0
+    with db._connect(git_db_path) as conn:
+        assert [r[0] for r in conn.execute("SELECT git_sha FROM checkpoints")] == [head]
     refs = db.list_reference_points(git_db_path)
     assert refs[0]["git_sha"] == head and refs[0]["type"] == "checkpoint"
 
@@ -129,6 +131,196 @@ def test_checkpoint_stores_full_sha(git_project: Path, git_db_path: Path):
 
     res = db.resolve_since_cutoff(git_db_path, since_sha=head, project_root=git_project)
     assert res.source == db.SOURCE_CHECKPOINT
+
+
+@workflow(
+    purpose="history checkpoint on an index of many nodes opens one connection and writes one checkpoints row "
+    "and no history rows, whatever the node count; the deprecated --node-types is accepted"
+)
+def test_checkpoint_is_one_write_whatever_the_node_count(
+    git_project: Path, git_db_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sqlite3
+
+    from axiom_graph.cli import main
+    from axiom_graph.models import AxiomNode
+
+    for i in range(200):
+        db.upsert_node(
+            git_db_path,
+            AxiomNode(
+                id=f"p::m::f{i}",
+                node_type="atomic_process",
+                subtype="function",
+                title=f"f{i}",
+                location="m.py",
+                source="ast",
+                code_hash="h",
+                desc_hash=None,
+                level_0=f"f{i}",
+                level_1=f"f{i}",
+            ),
+        )
+    with db._connect(git_db_path) as conn:
+        history_before = conn.execute("SELECT COUNT(*) FROM node_history").fetchone()[0]
+
+    seen = {"connections": 0, "statements": []}
+    real = sqlite3.connect
+
+    def counting(*args, **kwargs):
+        seen["connections"] += 1
+        conn = real(*args, **kwargs)
+        conn.set_trace_callback(seen["statements"].append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", counting)
+    result = CliRunner().invoke(
+        main, ["history", "checkpoint", str(git_project), "-m", "msg", "--node-types", "atomic_process"]
+    )
+    monkeypatch.setattr(sqlite3, "connect", real)
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-1] == "Recorded 1 checkpoint."
+    assert seen["connections"] == 1
+    writes = [s for s in seen["statements"] if s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))]
+    assert len(writes) == 1 and "INTO checkpoints" in writes[0]
+    with db._connect(git_db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM node_history").fetchone()[0] == history_before
+        assert [tuple(r) for r in conn.execute("SELECT message FROM checkpoints")] == [("msg",)]
+
+
+# ---------------------------------------------------------------------------
+# Resolution across the move of checkpoints into their own table
+# ---------------------------------------------------------------------------
+
+UNKNOWN_SHORT = "0123456789ab"
+UNKNOWN_FULL = UNKNOWN_SHORT + "cdef" * 7
+OTHER_BUILD = "d" * 40
+
+
+def _day(day: int, hour: int = 10, minute: int = 0) -> str:
+    return f"2026-03-{day:02d}T{hour:02d}:{minute:02d}:00.000000+00:00"
+
+
+def _legacy_project(root: Path) -> tuple[Path, str, str]:
+    """A git project whose index is rewound to the pre-checkpoints-table shape.
+
+    Three legacy checkpoints, each a batch of per-node ``CHECKPOINT`` rows at one
+    instant: a 12-char prefix of a real commit, a 12-char prefix git does not know
+    (with full-SHA build rows of the same commit), and the full HEAD SHA, run
+    twice.  Plus build rows at another commit.
+    """
+    from tests.test_schema_v6_storage import _git_repo, _make_v5_state
+
+    first, second = _git_repo(root)
+    db_path = root / ".axiom_graph" / "graph.db"
+    api.build_index(db_path, root)
+    with db._connect(db_path) as conn:
+        node_ids = [r[0] for r in conn.execute("SELECT id FROM nodes WHERE node_type = 'atomic_process'")]
+        _make_v5_state(conn)
+        rows = [
+            (node_ids[0], _day(1, 8), "CONTENT_ONLY", OTHER_BUILD, None),
+            (node_ids[0], _day(1, 9), "CONTENT_ONLY", UNKNOWN_FULL, None),
+            (node_ids[1], _day(1, 9), "CONTENT_ONLY", UNKNOWN_FULL, None),
+            *[(nid, _day(1), "CHECKPOINT", first[:12], json.dumps({"message": "legacy short"})) for nid in node_ids],
+            (node_ids[1], _day(1, 10, 30), "CONTENT_ONLY", UNKNOWN_FULL, None),
+            *[(nid, _day(2), "CHECKPOINT", UNKNOWN_SHORT, None) for nid in node_ids],
+            (node_ids[2], _day(2, 12), "DESC_ONLY", None, None),
+            *[(nid, _day(3), "CHECKPOINT", second, json.dumps({"message": "at head"})) for nid in node_ids],
+            # A second run of the same checkpoint: SHA lookups and the default resolve to the newer run.
+            *[(nid, _day(4), "CHECKPOINT", second, json.dumps({"message": "at head"})) for nid in node_ids],
+        ]
+        conn.executemany(
+            "INSERT INTO node_history (node_id, scanned_at, change_type, git_sha, meta, preserved) "
+            "VALUES (?, ?, ?, ?, ?, 1)",
+            rows,
+        )
+    return db_path, first, second
+
+
+@workflow(
+    purpose="After an index's per-node checkpoint rows move into the checkpoints table, report --since-sha "
+    "(a full SHA against a stored 12-char checkpoint, a 12-char SHA against a stored full one), the default "
+    "report and list_reference_points resolve to the same reference, cutoff, SHA and real events as before"
+)
+def test_reference_resolution_is_unchanged_by_the_checkpoint_move(tmp_path: Path):
+    口 = Step(
+        step_num=1,
+        name="Create a legacy index",
+        purpose="Three per-node checkpoints (a 12-char SHA git knows, a 12-char SHA it does not, the full HEAD SHA "
+        "run twice) among build rows at other commits",
+    )
+    db_path, first, second = _legacy_project(tmp_path)
+    with db._connect(db_path) as conn:
+        real_rows = dict(conn.execute("SELECT id, scanned_at FROM node_history WHERE change_type != 'CHECKPOINT'"))
+
+    口 = Step(
+        step_num=2,
+        name="Record the answers before the move",
+        purpose="What the index answered while checkpoints were per-node history rows: a checkpoint's cutoff was "
+        "its batch's instant and its SHA the stored one",
+    )
+    before = {
+        "full vs stored 12-char (git knows it)": (dict(since_sha=first), db.SOURCE_CHECKPOINT, _day(1), first[:12]),
+        "12-char vs stored 12-char": (dict(since_sha=first[:12]), db.SOURCE_CHECKPOINT, _day(1), first[:12]),
+        "full vs stored 12-char (unknown to git)": (
+            dict(since_sha=UNKNOWN_FULL),
+            db.SOURCE_CHECKPOINT,
+            _day(2),
+            UNKNOWN_SHORT,
+        ),
+        "12-char vs stored full": (dict(since_sha=second[:12]), db.SOURCE_CHECKPOINT, _day(4), second),
+        "default": ({}, db.SOURCE_DEFAULT_CHECKPOINT, _day(4), second),
+    }
+    refs_before = [
+        (second[:12], "checkpoint", _day(3), "at head"),
+        (UNKNOWN_SHORT, "checkpoint", _day(2), None),
+        (first[:12], "checkpoint", _day(1), "legacy short"),
+        (UNKNOWN_FULL[:12], "build", _day(1, 9), None),  # the same commit as the 12-char checkpoint, listed twice
+        (OTHER_BUILD[:12], "build", _day(1, 8), None),
+    ]
+
+    口 = Step(
+        step_num=3,
+        name="Upgrade on a normal build",
+        purpose="The checkpoints move into their own table and no CHECKPOINT history row is left",
+    )
+    summary = api.build_index(db_path, tmp_path)
+    assert not [w for w in summary.warnings if "db compact" in w]
+    with db._connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM node_history WHERE change_type = 'CHECKPOINT'").fetchone()[0] == 0
+
+    口 = Step(
+        step_num=4,
+        name="Compare report --since-sha and the default report",
+        purpose="Each reference resolves to the same source, cutoff, SHA (a known 12-char SHA now stored in full), "
+        "header and window of real events as before",
+    )
+    for name, (kwargs, source, cutoff, sha) in before.items():
+        data = api.compute_report(db_path, project_root=tmp_path, **kwargs)
+        res = data.resolution
+        assert (res.source, res.cutoff) == (source, cutoff), name
+        # A legacy 12-char SHA git can expand is stored in full now; it still names the same commit.
+        assert res.sha == (first if sha == first[:12] else sha), name
+        header = api.render_report_text(data, "summary").splitlines()[0]
+        label = "checkpoint at" if source == db.SOURCE_CHECKPOINT else "latest checkpoint at"
+        assert header.startswith(f"reference: {sha[:12]} — {label} {cutoff}"), (name, header)
+        window = {r["id"] for r in db.get_history_since(db_path, project_root=tmp_path, **kwargs)}
+        assert window & real_rows.keys() == {rid for rid, ts in real_rows.items() if ts > cutoff}, name
+
+    口 = Step(
+        step_num=5,
+        name="Compare the reference points",
+        purpose="list_reference_points lists the same entries and row counts, the build at a 12-char checkpoint's "
+        "commit once, as that checkpoint",
+    )
+    refs = db.list_reference_points(db_path)
+    listed = [(r["git_sha"][:12], r["type"], r["scanned_at"], r["message"]) for r in refs]
+    # The same entries, except that the build at the 12-char checkpoint's commit lists once, as that checkpoint.
+    assert listed == refs_before[:3] + refs_before[4:]
+    counts = {r["git_sha"][:12]: r["row_count"] for r in refs}
+    assert counts[UNKNOWN_SHORT] == 3, "history rows recorded at the commit, matched by prefix"
+    assert counts[first[:12]] == 0, "no build recorded that commit"
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +343,7 @@ def test_reference_header_on_every_format(mini_project: Path, db_path: Path):
     default_build = api.compute_report(db_path)
     assert api.render_report_text(default_build, "summary").startswith(f"reference: {FULL_B[:12]} — latest SHA")
 
-    _row(db_path, "p::m::f", "CHECKPOINT", _ts(5), git_sha=FULL_A)
+    db.insert_checkpoint(db_path, FULL_A, created_at=_ts(5))
     cases = {
         "checkpoint": (dict(since_sha=FULL_A[:8]), f"reference: {FULL_A[:12]} — checkpoint at {_ts(5)}"),
         "build": (dict(since_sha=FULL_B[:8]), f"reference: {FULL_B[:12]} — end of its first indexed build"),

@@ -53,6 +53,7 @@ from __future__ import annotations
 import ast
 import copy
 import functools
+import json
 import logging
 import os
 import shutil
@@ -64,6 +65,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
+from axiom_graph.index import doc_content
 from axiom_graph.models import hash16
 from axiom_graph.scanners._step_helpers import envelope_code_hash
 from axiom_graph.scanners.module_scanner import _extract_dflow_meta, _function_desc_text, _split_function
@@ -77,8 +79,117 @@ logger = logging.getLogger(__name__)
 #: returns for given bytes.  Bump it with any change to that output; the
 #: staleness scheme stamp then makes the next ``check`` re-hash every file
 #: once, so no file keeps a hash taken under the old scheme.  A golden-hash
-#: test pins the output to this value.
-HASHING_SCHEME = "3"
+#: test pins the output to this value.  Scheme 4 hashes a DocJSON section's
+#: narrowly normalised content and a DocJSON doc's canonical form instead of
+#: its raw bytes (:data:`DOCJSON_HASHING` keeps the scheme-3 formulas).
+HASHING_SCHEME = "4"
+
+
+# ---------------------------------------------------------------------------
+# DocJSON hash formulas, versioned by scheme
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DocJsonHashing:
+    """The DocJSON hash formulas of one hashing scheme.
+
+    Attributes:
+        section: ``(logical content) -> hash`` for a section node; its
+            ``code_hash`` and ``desc_hash`` both take this value.
+        envelope: ``(file text, parsed doc or None) -> hash`` for the doc
+            node (its ``code_hash``, ``desc_hash`` and ``docs.desc_hash``).
+            The parsed doc, when the caller already has it, saves a parse.
+    """
+
+    section: Callable[[str], str]
+    envelope: Callable[[str, "dict | None"], str]
+
+
+def _section_hash_v3(content: str) -> str:
+    """Scheme 3: the logical content string as it is."""
+    return hash16(content or "")
+
+
+def _section_hash_v4(content: str) -> str:
+    """Scheme 4: the logical content after the narrow normalisation."""
+    return hash16(doc_content.normalize_content(content or ""))
+
+
+def _envelope_hash_v3(raw_text: str, data: "dict | None" = None) -> str:
+    """Scheme 3: the raw file text."""
+    return hash16(raw_text)
+
+
+def _envelope_hash_v4(raw_text: str, data: "dict | None" = None) -> str:
+    """Scheme 4: the doc's canonical form; the raw text when the file is not a JSON object."""
+    if data is None:
+        try:
+            data = json.loads(raw_text)
+        except ValueError:
+            return hash16(raw_text)
+    if not isinstance(data, dict):
+        return hash16(raw_text)
+    return hash16(doc_content.canonical_doc_text(data))
+
+
+#: Every scheme's DocJSON formulas, so an index stamped under an older scheme
+#: can be re-baselined by comparing its stored hashes with both.  Markdown
+#: hashing is the same in every scheme and is not listed.
+DOCJSON_HASHING: dict[str, DocJsonHashing] = {
+    "3": DocJsonHashing(section=_section_hash_v3, envelope=_envelope_hash_v3),
+    "4": DocJsonHashing(section=_section_hash_v4, envelope=_envelope_hash_v4),
+}
+
+#: The scheme whose DocJSON formulas the scanner and the hasher use: always
+#: :data:`HASHING_SCHEME`, which must have an entry in :data:`DOCJSON_HASHING`
+#: (a test pins both).  A separate name only so a test can run the package as
+#: an older scheme by patching the two together.
+_CURRENT_DOCJSON_SCHEME = HASHING_SCHEME
+
+
+def docjson_hashing(scheme: str | None = None) -> DocJsonHashing:
+    """Return the DocJSON hash formulas of *scheme*.
+
+    Args:
+        scheme: A key of :data:`DOCJSON_HASHING`; ``None`` for the current
+            scheme's formulas.
+
+    Returns:
+        The formulas.
+
+    Raises:
+        KeyError: *scheme* has no recorded DocJSON formulas.
+    """
+    return DOCJSON_HASHING[scheme or _CURRENT_DOCJSON_SCHEME]
+
+
+def docjson_envelope_hash_of_file(abs_path: Path, scheme: str | None = None) -> str:
+    """Return the envelope hash of the DocJSON file at *abs_path* under *scheme*.
+
+    Args:
+        abs_path: The DocJSON file.
+        scheme: As for :func:`docjson_hashing`.
+
+    Returns:
+        The hash.
+
+    Raises:
+        OSError: The file cannot be read.
+    """
+    raw_text = abs_path.read_text(encoding="utf-8", errors="replace")
+    return docjson_hashing(scheme).envelope(raw_text, None)
+
+
+def _doc_envelope_hash(abs_path: Path) -> str:
+    """Return the current envelope hash of a document file: Markdown keeps the raw-text hash.
+
+    Raises:
+        OSError: The file cannot be read.
+    """
+    if abs_path.suffix.lower() == ".md":
+        return hash16(abs_path.read_text(encoding="utf-8", errors="replace"))
+    return docjson_envelope_hash_of_file(abs_path)
 
 
 # ---------------------------------------------------------------------------
@@ -475,11 +586,11 @@ def current_node_hash(
         return js_map.get(node.id, (node.code_hash, node.desc_hash))
 
     # DocJSON composite (file-level).  'docjson_doc' is the ADR-021 envelope
-    # subtype; legacy 'docjson' also covers markdown doc file nodes.
+    # subtype; legacy 'docjson' also covers markdown doc file nodes, which
+    # keep the raw-text hash.
     if subtype in ("docjson", "docjson_doc") and node_type == "composite_process":
         try:
-            raw_text = abs_path.read_text(encoding="utf-8", errors="replace")
-            file_hash = hash16(raw_text)
+            file_hash = _doc_envelope_hash(abs_path)
             return file_hash, file_hash
         except OSError as exc:
             logger.debug("Failed to read docjson file for hash: %s", exc)
@@ -630,11 +741,10 @@ def current_node_hashes_for_file(
             python_nodes.append(n)
         # else: unknown combination -- omit (caller falls back to stored).
 
-    # DocJSON composite — whole-file hash, computed once.
+    # DocJSON composite — envelope hash (canonical doc; Markdown: raw text), computed once.
     if docjson_composite_nodes:
         try:
-            raw_text = abs_path.read_text(encoding="utf-8", errors="replace")
-            file_hash = hash16(raw_text)
+            file_hash = _doc_envelope_hash(abs_path)
             for n in docjson_composite_nodes:
                 result[n.id] = (file_hash, file_hash)
         except OSError as exc:

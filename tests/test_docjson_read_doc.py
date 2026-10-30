@@ -391,3 +391,197 @@ def test_untagged_doc_reads_tags_none(project: Path) -> None:
 
     assert f"<!-- doc: {doc_id}  tags: (none)  file: docs/outline.json -->" in read
     assert "[tags:" not in header
+
+
+@workflow(purpose="The doc list shows each doc's tags and filters by tags it has and tags it lacks")
+def test_list_shows_tags_and_filters_by_tag_and_without_tag(project: Path) -> None:
+    """tag= keeps docs with every listed tag; without_tag= drops docs with any of them."""
+    for name, tags in (("open", ["pev-request"]), ("done", ["pev-request", "completed"]), ("plain", [])):
+        doc_trees.write_doc(project, f"docs/{name}.json", title=name.title())
+        builder.build(project)
+        if tags:
+            axiom_graph_update_doc_meta(str(project), f"proj::docs/{name}", tags=tags)
+
+    listing = {ln.split()[0]: ln for ln in axiom_graph_read_doc(str(project), "list").splitlines() if ln}
+    assert listing["proj::docs/done"] == "proj::docs/done  Done  [tags: pev-request, completed]  [docs/done.json]"
+    assert listing["proj::docs/plain"] == "proj::docs/plain  Plain  [docs/plain.json]"
+
+    def _listed(**kwargs) -> list[str]:
+        return [ln.split()[0] for ln in axiom_graph_read_doc(str(project), "list", **kwargs).splitlines() if ln]
+
+    assert _listed(tag="pev-request") == ["proj::docs/done", "proj::docs/open"]
+    assert _listed(tag=["pev-request", "completed"]) == ["proj::docs/done"]
+    assert _listed(tag="pev-request", without_tag=["completed", "archived"]) == ["proj::docs/open"]
+    assert _listed(without_tag="pev-request") == ["proj::docs/plain"]
+    assert axiom_graph_read_doc(str(project), "proj::docs/done", tag="completed").startswith("ERROR:")
+
+
+@workflow(purpose="A section's own tags show beside it in an outline and after its heading in a read")
+def test_section_tags_show_in_outline_and_body(project: Path) -> None:
+    """The tag note follows the size on the outline line and the id comment on the heading line."""
+    doc_trees.write_doc(
+        project,
+        "docs/rows.json",
+        title="Rows",
+        sections=[
+            {"id": "row-a", "heading": "Row A", "content": "body a", "tags": ["violated"]},
+            {"id": "row-b", "heading": "Row B", "content": "body b"},
+        ],
+    )
+    builder.build(project)
+    doc_id = "proj::docs/rows"
+
+    lines = _outline_lines(axiom_graph_read_doc(str(project), doc_id, outline=True))
+    assert re.fullmatch(rf"- {doc_id}::row-a  Row A  \([\d,]+ chars\)  \[tags: violated\]", lines[f"{doc_id}::row-a"])
+    assert "[tags:" not in lines[f"{doc_id}::row-b"]
+
+    read = axiom_graph_read_doc(str(project), doc_id)
+    assert f"## Row A  <!-- id: {doc_id}::row-a -->  [tags: violated]\n" in read
+    assert f"## Row B  <!-- id: {doc_id}::row-b -->\n" in read
+    size = int(re.search(r"\(([\d,]+) chars", lines[f"{doc_id}::row-a"]).group(1).replace(",", ""))
+    assert len(_strip_doc_head(axiom_graph_read_doc(str(project), section_ids=[f"{doc_id}::row-a"]))) == size
+
+
+@workflow(purpose="outline depth= lists only the top levels of the tree, still counting what lies below")
+def test_outline_depth_limits_tree(project: Path) -> None:
+    """depth=1 keeps the top level with its subsection counts; depth needs outline=True and must be positive."""
+    doc_id = _tree_doc(project)
+    builder.build(project)
+
+    lines = _outline_lines(axiom_graph_read_doc(str(project), doc_id, outline=True, depth=1))
+    assert list(lines) == [f"{doc_id}::parent", f"{doc_id}::refs"]
+    assert "2 subsections" in lines[f"{doc_id}::parent"]
+
+    two = _outline_lines(axiom_graph_read_doc(str(project), doc_id, section="parent", outline=True, depth=2))
+    assert list(two) == [f"{doc_id}::parent", f"{doc_id}::parent.a", f"{doc_id}::parent.b"]
+
+    cut = axiom_graph_read_doc(str(project), doc_id, outline=True, depth=1, max_chars=150)
+    assert "1 of 2 sections shown" in cut and "outline=True, depth=1]" in cut
+
+    assert axiom_graph_read_doc(str(project), doc_id, depth=1).startswith("ERROR:")
+    assert axiom_graph_read_doc(str(project), doc_id, outline=True, depth=0).startswith("ERROR:")
+
+
+def _labelled_rows_doc(project: Path) -> str:
+    """Write a doc of rows that keep their state in ``**Label.** value`` lines; return its doc id."""
+    doc_trees.write_doc(
+        project,
+        "docs/queue.json",
+        title="Queue",
+        sections=[
+            {"id": "row-a", "heading": "Row A", "content": "**Owner.** `ops` — **State.** `open`\n**Due.** friday"},
+            {
+                "id": "row-b",
+                "heading": "Row B",
+                "content": "**Claim.** **`parse` drops the tail.**\n**Owner.** dev\n**State.** closed",
+            },
+            {"id": "row-c", "heading": "Row C", "content": "**Owner.** qa\n\n**State.** `open`"},
+            {"id": "row-d", "heading": "Row D", "content": "**State.** blocked\n**Owner.** ops"},
+            {
+                "id": "group",
+                "heading": "Group",
+                "content": "Rows kept under a heading.",
+                "sections": [{"id": "row-e", "heading": "Row E", "content": "- **State.** open\n- **Owner.** ops"}],
+            },
+        ],
+    )
+    return "proj::docs/queue"
+
+
+@workflow(purpose="An outline shows the labelled fields asked for and lists only the rows whose labels match")
+def test_outline_fields_and_where_list_matching_rows(project: Path) -> None:
+    """fields shows Owner / Due values; where keeps rows by State; the doc file is not rewritten."""
+    口 = Step(step_num=1, name="Write a doc of labelled rows", purpose="Two labels on one line, a bold-sentence value")
+    doc_id = _labelled_rows_doc(project)
+    builder.build(project)
+    before = (project / "docs" / "queue.json").read_bytes()
+
+    口 = Step(step_num=2, name="Outline the open rows with owners and due dates", purpose="One where value")
+    result = axiom_graph_read_doc(str(project), doc_id, outline=True, fields=["Owner", "Due"], where={"State": "open"})
+    lines = _outline_lines(result)
+    assert list(lines) == [f"{doc_id}::row-a", f"{doc_id}::row-c", f"{doc_id}::group.row-e"]
+    assert re.fullmatch(
+        rf"- {doc_id}::row-a  Row A  \([\d,]+ chars\)  Owner: ops  Due: friday", lines[f"{doc_id}::row-a"]
+    )
+    assert lines[f"{doc_id}::row-c"].endswith(")  Owner: qa")
+    assert lines[f"{doc_id}::group.row-e"].startswith(f"  - {doc_id}::group.row-e  Row E  (")
+    assert result.splitlines()[0].startswith(f"{doc_id}  Queue  (6 sections, ")
+    assert ", 3 matching)" in result.splitlines()[0]
+
+    口 = Step(step_num=3, name="Widen the filter to a list of values", purpose="Any listed value matches")
+    wide = axiom_graph_read_doc(
+        str(project), doc_id, outline=True, fields=["Claim"], where={"State": ["open", "closed"]}
+    )
+    wide_lines = _outline_lines(wide)
+    assert list(wide_lines) == [f"{doc_id}::row-a", f"{doc_id}::row-b", f"{doc_id}::row-c", f"{doc_id}::group.row-e"]
+    assert wide_lines[f"{doc_id}::row-b"].endswith("  Claim: **`parse` drops the tail.**")
+    claim = axiom_graph_read_doc(str(project), doc_id, outline=True, where={"Claim": "**`parse` drops the tail.**"})
+    assert list(_outline_lines(claim)) == [f"{doc_id}::row-b"]
+
+    口 = Step(step_num=4, name="Check nothing was rewritten", purpose="Fields are read, never stored")
+    assert (project / "docs" / "queue.json").read_bytes() == before
+
+    口 = Step(step_num=5, name="Reject misuse", purpose="fields / where need outline=True and well-formed values")
+    assert axiom_graph_read_doc(str(project), doc_id, fields=["Owner"]).startswith("ERROR:")
+    assert axiom_graph_read_doc(str(project), doc_id, where={"State": "open"}).startswith("ERROR:")
+    assert axiom_graph_read_doc(str(project), doc_id, outline=True, fields="Owner").startswith("ERROR:")
+    assert axiom_graph_read_doc(str(project), doc_id, outline=True, where={"State": 3}).startswith("ERROR:")
+    assert axiom_graph_read_doc(str(project), doc_id, outline=True, where=["State"]).startswith("ERROR:")
+
+
+@workflow(purpose="A budget-cut filtered outline's hint repeats fields and where, so the rest stays filtered")
+def test_filtered_outline_hint_keeps_the_filter(project: Path) -> None:
+    """Following the hint returns the remaining matching rows only, with their fields."""
+    doc_trees.write_doc(
+        project,
+        "docs/rows.json",
+        title="Rows",
+        sections=[
+            {"id": f"r{i}", "heading": f"R{i}", "content": f"**State.** {'open' if i % 2 else 'done'}\n**Owner.** o{i}"}
+            for i in range(10)
+        ],
+    )
+    builder.build(project)
+    doc_id = "proj::docs/rows"
+    open_ids = [f"{doc_id}::r{i}" for i in range(1, 10, 2)]
+
+    cut = axiom_graph_read_doc(
+        str(project), doc_id, outline=True, fields=["Owner"], where={"State": "open"}, max_chars=250
+    )
+    first = _outline_lines(cut)
+    assert first and len(first) < len(open_ids)
+    assert f"of {len(open_ids)} sections shown" in cut
+    m = re.search(
+        r"Outline the rest with section_ids=(\[.*?\]), outline=True, fields=(\[.*?\]), where=(\{.*?\})\]", cut
+    )
+    assert m, cut
+
+    rest = axiom_graph_read_doc(
+        str(project),
+        section_ids=json.loads(m.group(1)),
+        outline=True,
+        fields=json.loads(m.group(2)),
+        where=json.loads(m.group(3)),
+    )
+
+    rest_lines = _outline_lines(rest)
+    assert list(first) + list(rest_lines) == open_ids
+    assert all("  Owner: o" in ln for ln in rest_lines.values())
+
+
+def test_mcp_read_doc_passes_fields_and_where(project: Path) -> None:
+    """The MCP tool takes fields / where as JSON values and forwards them to the outline."""
+    import asyncio  # noqa: PLC0415
+
+    from axiom_graph.mcp.server import mcp  # noqa: PLC0415
+
+    doc_id = _labelled_rows_doc(project)
+    builder.build(project)
+
+    args = {"project_root": str(project), "doc_id": doc_id, "outline": True}
+    args |= {"fields": ["Owner"], "where": {"State": ["blocked"]}}
+    text = list(asyncio.run(mcp.call_tool("axiom_graph_read_doc", args)))[0].text
+
+    lines = _outline_lines(text)
+    assert list(lines) == [f"{doc_id}::row-d"]
+    assert lines[f"{doc_id}::row-d"].endswith("  Owner: ops")

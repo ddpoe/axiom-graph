@@ -102,6 +102,52 @@ def resolve_commit(project_root: Path, sha_prefix: str) -> tuple[str, str] | Non
     return full_sha, committed.astimezone(timezone.utc).isoformat()
 
 
+def expand_commit_prefixes(project_root: Path | None, prefixes: list[str], timeout: int = 30) -> dict[str, str]:
+    """Expand abbreviated commit SHAs to full SHAs with one git call.
+
+    Feeds every prefix to one ``git cat-file --batch-check`` as
+    ``<prefix>^{commit}``; git answers one line per input, either
+    ``<full sha> commit <size>`` or ``<input> missing`` / ``ambiguous``.
+
+    Args:
+        project_root: Repo root to run git in, or ``None``.
+        prefixes: Hex SHA prefixes to expand.  Non-hex entries are ignored.
+        timeout: Seconds before the git call is abandoned.
+
+    Returns:
+        Prefix -> full SHA for every prefix git resolved to exactly one
+        commit.  A prefix that is unknown, ambiguous or not a commit is left
+        out, as is everything when *project_root* is ``None``, the directory
+        is not a repository, or git is unavailable.
+    """
+    wanted = [p for p in dict.fromkeys(prefixes) if p and all(c in "0123456789abcdefABCDEF" for c in p)]
+    if project_root is None or not wanted:
+        return {}
+    try:
+        result = subprocess.run(
+            ["git", "cat-file", "--batch-check"],
+            cwd=str(project_root),
+            input="".join(f"{p}^{{commit}}\n" for p in wanted),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except Exception as exc:
+        logger.debug("git cat-file --batch-check error: %s", exc)
+        return {}
+    if result.returncode != 0:
+        logger.debug("git cat-file --batch-check failed: %s", result.stderr.strip())
+        return {}
+    expanded: dict[str, str] = {}
+    for prefix, line in zip(wanted, result.stdout.splitlines()):
+        parts = line.split()
+        if len(parts) == 3 and parts[1] == "commit" and parts[0].lower().startswith(prefix.lower()):
+            expanded[prefix] = parts[0]
+    return expanded
+
+
 def _parse_name_status_renames(raw: str) -> dict[str, str]:
     """Parse ``git diff --name-status -M`` output into old_path -> new_path."""
     pairs: dict[str, str] = {}

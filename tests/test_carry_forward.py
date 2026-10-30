@@ -23,6 +23,7 @@ from axiom_annotations import Step, workflow
 from click.testing import CliRunner
 
 from axiom_graph.cli import main as cli_main
+from axiom_graph.db.migrations import CURRENT_SCHEMA_VERSION
 from axiom_graph.docjson.api import axiom_graph_add_link, axiom_graph_patch_section, axiom_graph_write_doc
 from axiom_graph.index import db
 from axiom_graph.index.paths import db_path as _db_path
@@ -616,18 +617,25 @@ def test_full_carry_names_the_worktrees_latest_verification(
     assert _statuses(project, SPEC)[SPEC] == ("VERIFIED", "VERIFIED")
 
 
-@pytest.mark.parametrize("mismatch", ["schema", "project", "same_index"])
+@pytest.mark.parametrize("mismatch", ["schema", "project", "hashing", "same_index"])
 def test_refuses_indexes_that_cannot_be_compared(project: Path, tmp_path: Path, mismatch: str) -> None:
-    """A worktree index with another schema version or project id, or the index itself, is refused untouched."""
+    """A worktree index with another schema version, project id or hashing scheme, or the index itself, is refused untouched."""
     branch = _branch(project, tmp_path)
     if mismatch == "schema":
         with sqlite3.connect(_db_path(str(branch))) as conn:
             conn.execute("PRAGMA user_version = 4")
-        expected = "schema versions differ: this index is v5, the worktree index is v4"
+        expected = f"schema versions differ: this index is v{CURRENT_SCHEMA_VERSION}, the worktree index is v4"
     elif mismatch == "project":
         with sqlite3.connect(_db_path(str(branch))) as conn:
             conn.execute("UPDATE index_meta SET value = 'other' WHERE key = 'project_id'")
         expected = "project ids differ: this index is 'proj', the worktree index is 'other'"
+    elif mismatch == "hashing":
+        with sqlite3.connect(_db_path(str(branch))) as conn:
+            conn.execute(
+                "UPDATE index_meta SET value = 'h3' || substr(value, instr(value, '.')) WHERE key = ?",
+                (db.STALENESS_SCHEME_META_KEY,),
+            )
+        expected = r"hashing schemes differ: the worktree index has hashing scheme 3.*run `axiom-graph check` in"
     else:
         branch = project
         expected = "this checkout's own index"

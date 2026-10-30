@@ -126,6 +126,10 @@ from axiom_graph.cli.stamps import stamps_group  # noqa: E402
 
 main.add_command(stamps_group)
 
+from axiom_graph.cli.storage import db_group  # noqa: E402
+
+main.add_command(db_group)
+
 from axiom_graph.cli.workflows import cmd_workflows_export, workflows_group  # noqa: E402
 
 main.add_command(workflows_group)

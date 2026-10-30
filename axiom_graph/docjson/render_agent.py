@@ -11,6 +11,7 @@ programmatically reference sections and follow cross-references.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -91,6 +92,26 @@ def linked_nodes(db_path: "Path", section_docs: dict[str, str]) -> dict[str, lis
     return out
 
 
+def section_tag_note(sec: dict) -> str:
+    """Return ``"  [tags: a, b]"`` for a section dict that has tags, else ``""``.
+
+    Args:
+        sec: Section dict from the DB; its ``tags`` is a JSON list string,
+            a list, or ``None``.
+
+    Returns:
+        The note, tags in stored order.
+    """
+    raw = sec.get("tags")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = []
+    tags = [str(t) for t in raw or []]
+    return f"  [tags: {', '.join(tags)}]" if tags else ""
+
+
 def _render_section_block(
     db_path: "Path",
     doc_id: str,
@@ -98,6 +119,7 @@ def _render_section_block(
     *,
     linked: list[LinkedNode] | None = None,
     tag: Callable[[str], str] | None = None,
+    show_tags: bool = False,
 ) -> str:
     """Render one section: heading with id annotation, content, linked-nodes footer.
 
@@ -114,6 +136,8 @@ def _render_section_block(
         tag: Node id -> its ``"  [STATUS, ...]"`` tag, or ``""``: appended
             to the heading line (after the id annotation) and to each
             linked-node entry.  ``None`` tags nothing.
+        show_tags: Append the section's own tags, ``  [tags: a, b]``, to
+            the heading line after the id annotation (before any status).
 
     Returns:
         The section's Markdown, ending with a blank line.
@@ -124,8 +148,9 @@ def _render_section_block(
     prefix = "#" * max(2, min(level, 6))
     sec_raw_id = sec.get("id", "")
     id_annotation = f"  <!-- id: {sec_raw_id} -->" if sec_raw_id else ""
+    tag_note = section_tag_note(sec) if show_tags else ""
     status = tag(sec["id"]) if tag is not None else ""
-    lines: list[str] = [f"{prefix} {heading}{id_annotation}{status}", ""]
+    lines: list[str] = [f"{prefix} {heading}{id_annotation}{tag_note}{status}", ""]
     if content:
         lines.append(content)
         lines.append("")

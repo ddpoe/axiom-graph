@@ -9,6 +9,7 @@ render_level_1(nodes)   — one line per node: ``{id}  {level_1}  @ location`` (
 render_level_2(nodes)   — full level_2 block per node
 render_steps(nodes)     — numbered step list for nodes that have level_steps
 render_graph(node, edges, direction) — ASCII tree of connected edges
+render_doc_graph(node, edges, ...) — a doc's edges, grouped by the section each attaches to
 """
 
 from __future__ import annotations
@@ -205,6 +206,94 @@ def render_graph(
             lines.append("  incoming:")
             lines.extend(in_lines)
 
+    return "\n".join(lines)
+
+
+def _plural(n: int, word: str) -> str:
+    """``"1 section"`` / ``"3 sections"``."""
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def render_doc_graph(
+    node: AxiomNode,
+    edges: list[AxiomEdge],
+    *,
+    members: frozenset[str],
+    sections: int,
+    internal: int,
+    direction: str = "out",
+    node_lookup: dict[str, AxiomNode] | None = None,
+    badges: Mapping[str, str] | None = None,
+) -> str:
+    """ASCII tree of a doc's edges, grouped under the doc node or section each attaches to.
+
+    The doc mode of :func:`render_graph`: the root line is the same, then a
+    line with the doc's section count and how many internal edges (both ends
+    inside the doc) were left out, then ``outgoing:`` / ``incoming:`` blocks
+    in which each doc member an edge attaches to heads its own group, its
+    edges indented below it and any further hops nested under those.
+
+    Args:
+        node: The doc node.
+        edges: The doc's edges with an end outside it (``doc_edges``).
+        members: Ids of the doc's node and sections, at least those *edges* name.
+        sections: How many sections the doc has.
+        internal: How many internal edges were left out.
+        direction: ``"out"``, ``"in"``, or ``"both"``.
+        node_lookup: Optional ``{node_id: AxiomNode}``; function-level nodes
+            get a ``@ path#L10-L45`` suffix.
+        badges: Optional ``{node_id: suffix}`` appended to the lines naming that node.
+
+    Returns:
+        The rendered tree.
+    """
+    badges = badges or {}
+
+    def _fmt(nid: str) -> str:
+        """Return ``nid  @ location`` for function nodes when lookup is set, then the node's badge."""
+        if node_lookup and nid in node_lookup:
+            loc = node_lookup[nid].level_3_location
+            if loc and "#L" in loc:
+                return f"{nid}  @ {loc}{badges.get(nid, '')}"
+        return f"{nid}{badges.get(nid, '')}"
+
+    lines = [f"[{node.node_type}] {node.id}{badges.get(node.id, '')}"]
+    lines.append(f"  {_plural(sections, 'section')}; {_plural(internal, 'internal edge')} left out")
+    if not edges:
+        lines.append("  (no edges)")
+        return "\n".join(lines)
+
+    out_adj: dict[str, list[tuple[str, str]]] = {}
+    in_adj: dict[str, list[tuple[str, str]]] = {}
+    for e in edges:
+        out_adj.setdefault(e.from_id, []).append((e.edge_type, e.to_id))
+        in_adj.setdefault(e.to_id, []).append((e.edge_type, e.from_id))
+    # Doc members in the order the edges first name them (doc_edges groups by member).
+    ordered = [nid for nid in dict.fromkeys(n for e in edges for n in (e.from_id, e.to_id)) if nid in members]
+
+    def _tree(adj: dict, current: str, visited: set[str], indent: str, arrow: str) -> list[str]:
+        result = []
+        for etype, other in adj.get(current, []):
+            result.append(f"{indent}{arrow.format(etype)} {_fmt(other)}")
+            if other not in visited and other not in members:
+                visited.add(other)
+                result.extend(_tree(adj, other, visited, indent + "    ", arrow))
+        return result
+
+    blocks = (("outgoing", out_adj, "--[{}]-->", ("out", "both")), ("incoming", in_adj, "<--[{}]--", ("in", "both")))
+    for label, adj, arrow, wanted in blocks:
+        if direction not in wanted:
+            continue
+        block: list[str] = []
+        visited: set[str] = set()
+        for member in ordered:
+            sub = _tree(adj, member, visited, "      ", arrow)
+            if sub:
+                block.append(f"    {_fmt(member)}")
+                block.extend(sub)
+        if block:
+            lines.append(f"  {label}:")
+            lines.extend(block)
     return "\n".join(lines)
 
 

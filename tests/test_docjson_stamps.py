@@ -22,6 +22,7 @@ from axiom_annotations import Step, workflow
 from axiom_graph.docjson.api import (
     axiom_graph_accept_doc_edits,
     axiom_graph_patch_section,
+    canonical_doc_bytes,
     axiom_graph_update_section,
     axiom_graph_write_doc,
 )
@@ -80,8 +81,13 @@ def _sections(root: Path, slug: str = "spec") -> dict[str, dict]:
     return doc_stamps.load_section_dicts(_file(root, slug))
 
 
-def _hand_edit(root: Path, edits: dict[str, str | None], add: dict | None = None, slug: str = "spec") -> None:
-    """Edit section contents in the file the way an editor would (``None`` drops the stamp only)."""
+def _hand_edit(
+    root: Path, edits: dict[str, str | None], add: dict | None = None, slug: str = "spec", crlf: bool = False
+) -> None:
+    """Edit section contents in the file the way an editor would (``None`` drops the stamp only).
+
+    With *crlf* the file is saved with CRLF line ends and no final newline, as a Windows editor might.
+    """
     time.sleep(0.02)
     path = _file(root, slug)
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -93,7 +99,11 @@ def _hand_edit(root: Path, edits: dict[str, str | None], add: dict | None = None
             flat[dot]["content"] = content
     if add:
         data["sections"].append(add)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    text = json.dumps(data, indent=2)
+    if crlf:
+        path.write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+    else:
+        path.write_text(text, encoding="utf-8")
 
 
 def _raw_rows(root: Path, node_id: str) -> list[dict]:
@@ -395,15 +405,18 @@ def test_write_to_a_sibling_catches_an_absorbed_hand_edit(project: Path) -> None
 
 
 @workflow(
-    purpose="Accepting a flagged raw DocJSON edit stamps the file without changing the section's content or hashes, "
-    "verifies it with the accept op, silences later builds, and the event shows in report and history"
+    purpose="Accepting a flagged raw DocJSON edit (single-string content, CRLF file) stamps the file without "
+    "changing the section's content or hashes, lands the doc in canonical form, verifies it with the accept op, "
+    "silences later builds, and the event shows in report and history"
 )
 def test_accept_stamps_and_verifies_a_flagged_edit(project: Path) -> None:
     _setup_written(project)
     dbp = _db_path(str(project))
-    _hand_edit(project, {"s2": "Edited by hand."})
+    hand_text = "Edited by hand.  It runs to a second sentence.\n\nAnd a second paragraph."
+    _hand_edit(project, {"s2": hand_text}, crlf=True)
     assert build_index(dbp, project).raw_docjson_edits == [S[2]]
     raw_bytes = _file(project).read_bytes()
+    assert b"\r\n" in raw_bytes and raw_bytes != canonical_doc_bytes(raw_bytes)[0]
 
     listing = axiom_graph_accept_doc_edits(str(project), dry_run=True)
     assert S[2] in listing and _file(project).read_bytes() == raw_bytes
@@ -411,6 +424,10 @@ def test_accept_stamps_and_verifies_a_flagged_edit(project: Path) -> None:
     node_before = db.get_node(dbp, S[2])
     out = axiom_graph_accept_doc_edits(str(project), section_ids=[S[2]])
     assert "Accepted 1 section(s)" in out
+    accepted = _file(project).read_bytes()
+    assert accepted == canonical_doc_bytes(accepted)[0] and b"\r\n" not in accepted
+    assert isinstance(json.loads(accepted)["sections"][1]["content"], list)
+    assert _sections(project)["s2"]["content"] == hand_text
     assert doc_stamps.stamp_state(_sections(project)["s2"]) == doc_stamps.STAMP_VALID
     node_after = db.get_node(dbp, S[2])
     assert (node_after.level_2, node_after.desc_hash) == (node_before.level_2, node_before.desc_hash)

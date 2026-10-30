@@ -294,6 +294,26 @@ class TestRenderDocToFile:
         assert any("not found" in w.lower() for w in result.warnings)
         assert not out.exists()
 
+    def test_provenance_hash_is_over_the_written_body(self, mini_project: Path):
+        """A body with CR line endings is hashed as the LF bytes that land on disk."""
+        import hashlib
+
+        _project(mini_project)
+        doc_id = _seed_doc(
+            mini_project,
+            "readme",
+            "axiom-graph",
+            [{"id": "i", "heading": "I", "level": 2, "content": "One.\r\nTwo.\rThree."}],
+        )
+        out = mini_project / "README.md"
+        result = render_doc_to_file(mini_project, doc_id, out, overwrite=True)
+        raw = out.read_bytes()
+        stamp_line, _, written_body = raw.decode("utf-8").partition("\n\n")
+        assert b"\r" not in raw
+        expected = hashlib.sha256(written_body.encode("utf-8")).hexdigest()[:12]
+        assert result.manifest_entry["hash"] == expected
+        assert f"@ {expected};" in stamp_line
+
 
 # ---------------------------------------------------------------------------
 # Task 5: path-safety + hybrid manifest

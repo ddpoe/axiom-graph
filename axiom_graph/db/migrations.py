@@ -55,9 +55,24 @@ Registered steps:
   verifications keep the clock rule until they are re-verified.  It also
   clears every per-file last-hashed fingerprint, so the next staleness pass
   re-hashes each recorded file once and stores real live hashes.
+- **v6** — move checkpoints into their own ``checkpoints`` table (one row
+  per ``history checkpoint`` run, timed at the earliest of its per-node
+  ``CHECKPOINT`` history rows, a 12-char SHA expanded to the full
+  SHA when the caller passed the project root) and delete the
+  ``CHECKPOINT`` history rows; drop the retired semantic-search tables
+  (``embedding_hashes``, ``vec_embeddings`` and its shadow tables, removed
+  by hand when the ``vec0`` module is not loaded); run an FTS5
+  ``optimize`` and record the segment row count it leaves.  After the step
+  commits, the runner VACUUMs the file on its own connection when there is
+  disk room and no other writer, and otherwise reports that
+  ``axiom-graph db compact --apply`` will reclaim the space.
 
 Preservation contract (ADR-021 migration amendment): migration steps never
-modify ``node_history``, ``node_verification``, or ``node_renames``.
+modify ``node_history``, ``node_verification``, or ``node_renames`` -- with
+one exception, v6, which deletes the ``CHECKPOINT`` rows of
+``node_history`` after copying them into ``checkpoints``: the checkpoint
+data moves, it is not lost (one row per checkpoint instead of one per node
+per checkpoint), and every other history row is untouched.
 Preservation is structural — node IDs are stable, so those tables keep
 pointing at the right rows.  The v1 step performs one **read-only** query
 against ``node_history`` (preserved DELETED tombstone check) to avoid
@@ -72,7 +87,10 @@ touches no history, verification or rename row.  The v5 step adds two ``nodes`` 
 creates the pairs table and writes only pair rows and (to NULL) the
 per-file ``file_state.hashed_fp``; it reads
 ``node_verification`` (to find the verified dependents) and modifies no
-history, verification or rename row.
+history, verification or rename row.  The v6 step writes ``checkpoints``,
+deletes ``CHECKPOINT`` history rows only, drops the retired tables and
+rewrites the full-text segments (search results are unchanged); it touches
+no verification or rename row.
 """
 
 from __future__ import annotations
@@ -90,7 +108,7 @@ logger = logging.getLogger(__name__)
 
 #: Schema version written by the current package.  Bump when registering a
 #: new migration step.
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 
 class SchemaVersionError(RuntimeError):
@@ -590,6 +608,184 @@ def _migrate_v5_verification_pairs(conn: sqlite3.Connection) -> None:
     logger.info("migration v5: backfilled %d verification pair(s)", written)
 
 
+# ---------------------------------------------------------------------------
+# Migration step v6 — checkpoints table, dead tables, FTS optimize
+# ---------------------------------------------------------------------------
+
+#: Tables of the retired semantic-search feature.  ``vec_embeddings`` is a
+#: ``vec0`` virtual table (sqlite-vec), whose shadow tables are named
+#: ``vec_embeddings_*``.
+_DEAD_PLAIN_TABLES: tuple[str, ...] = ("embedding_hashes",)
+_DEAD_VEC_TABLE = "vec_embeddings"
+
+
+def _legacy_checkpoint_shas(conn: sqlite3.Connection) -> list[str]:
+    """Return the distinct abbreviated SHAs stored on ``CHECKPOINT`` history rows.
+
+    A full SHA is 40 hex characters (64 in a SHA-256 repository); anything
+    shorter is a legacy prefix the v6 step can expand.
+
+    Args:
+        conn: Open connection to the index.
+
+    Returns:
+        The distinct SHAs shorter than 40 characters.
+    """
+    rows = conn.execute(
+        "SELECT DISTINCT git_sha FROM node_history "
+        "WHERE change_type = 'CHECKPOINT' AND git_sha IS NOT NULL AND LENGTH(git_sha) < 40"
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def _checkpoint_message(meta: str | None) -> str | None:
+    """Return the ``message`` a checkpoint row's meta JSON holds, or ``None``."""
+    if not meta:
+        return None
+    try:
+        parsed = json.loads(meta)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    message = parsed.get("message")
+    return str(message) if message is not None else None
+
+
+def _move_checkpoints(conn: sqlite3.Connection, full_shas: dict[str, str]) -> tuple[int, int]:
+    """Copy the per-node ``CHECKPOINT`` history rows into ``checkpoints``, then delete them.
+
+    One checkpoint per ``history checkpoint`` run: a run wrote one row per
+    node, so among the rows of one stored (SHA, meta) a node's k-th row
+    belongs to run k.  Each run becomes one checkpoint timed at the earliest
+    ``scanned_at`` of its rows, its SHA expanded through *full_shas*.  Two
+    runs at one commit stay two checkpoints, as two runs' rows were before:
+    the SHA resolver's newest match and a node's diff baseline keep their
+    pre-v6 answers, and ``list_reference_points`` lists the commit once.
+    Rows are inserted oldest first, so ids rise with time.
+
+    Args:
+        conn: Open connection inside the runner's migration transaction.
+        full_shas: Abbreviated SHA -> full SHA, for the prefixes git resolved.
+
+    Returns:
+        ``(checkpoints written, history rows deleted)``.
+    """
+    runs = conn.execute(
+        "WITH numbered AS ("
+        "  SELECT git_sha, meta, scanned_at,"
+        "         ROW_NUMBER() OVER (PARTITION BY git_sha, meta, node_id ORDER BY id) AS run"
+        "  FROM node_history WHERE change_type = 'CHECKPOINT'"
+        ") "
+        "SELECT git_sha, meta, MIN(scanned_at) AS created_at FROM numbered "
+        "GROUP BY git_sha, meta, run ORDER BY created_at, run"
+    ).fetchall()
+    conn.executemany(
+        "INSERT INTO checkpoints (created_at, git_sha, message) VALUES (?, ?, ?)",
+        [
+            (
+                row["created_at"],
+                full_shas.get(row["git_sha"], row["git_sha"]) if row["git_sha"] else None,
+                _checkpoint_message(row["meta"]),
+            )
+            for row in runs
+        ],
+    )
+    deleted = conn.execute("DELETE FROM node_history WHERE change_type = 'CHECKPOINT'").rowcount
+    return len(runs), deleted
+
+
+def _drop_dead_tables(conn: sqlite3.Connection) -> list[str]:
+    """Drop the retired semantic-search tables, with or without the ``vec0`` module.
+
+    ``embedding_hashes`` is an ordinary table.  ``vec_embeddings`` is a
+    ``vec0`` virtual table: a plain ``DROP TABLE`` works only while
+    sqlite-vec is loaded.  Without it, the shadow tables are dropped one by
+    one and the virtual table's schema row is removed under
+    ``PRAGMA writable_schema`` (bumping ``schema_version`` so every
+    connection re-reads the schema).  A DB without these tables is a no-op.
+
+    Args:
+        conn: Open connection inside the runner's migration transaction.
+
+    Returns:
+        The names of the tables dropped.
+    """
+    dropped: list[str] = []
+    for name in _DEAD_PLAIN_TABLES:
+        if _table_exists(conn, name):
+            conn.execute(f'DROP TABLE "{name}"')
+            dropped.append(name)
+    if not _table_exists(conn, _DEAD_VEC_TABLE):
+        return dropped
+    shadows = [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE ? ESCAPE '\\'",
+            (_DEAD_VEC_TABLE.replace("_", "\\_") + "\\_%",),
+        ).fetchall()
+    ]
+    try:
+        conn.execute(f'DROP TABLE "{_DEAD_VEC_TABLE}"')
+    except sqlite3.OperationalError as exc:
+        logger.info("migration v6: %s cannot be dropped normally (%s); removing it by hand", _DEAD_VEC_TABLE, exc)
+        for shadow in shadows:
+            if _table_exists(conn, shadow):
+                conn.execute(f'DROP TABLE "{shadow}"')
+        conn.execute("PRAGMA writable_schema = ON")
+        try:
+            conn.execute("DELETE FROM sqlite_master WHERE type = 'table' AND name = ?", (_DEAD_VEC_TABLE,))
+            version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            conn.execute(f"PRAGMA schema_version = {version + 1:d}")
+        finally:
+            conn.execute("PRAGMA writable_schema = OFF")
+    dropped.append(_DEAD_VEC_TABLE)
+    dropped.extend(shadows)
+    return dropped
+
+
+def _migrate_v6_checkpoints_and_storage(conn: sqlite3.Connection, full_shas: dict[str, str] | None = None) -> None:
+    """Move checkpoints into their own table, drop dead tables and merge the full-text segments.
+
+    - Creates ``checkpoints`` with ``IF NOT EXISTS`` (``init_db`` has
+      already created it on an existing DB).
+    - Writes one checkpoint per ``history checkpoint`` run recorded in the
+      ``CHECKPOINT`` history rows (a node's k-th row of one stored SHA and
+      meta is run k), at the earliest ``scanned_at`` of its rows, with the
+      meta's ``message``; a 12-char SHA is stored in full when *full_shas*
+      has it (the runner expands them with git when it is given the project
+      root), otherwise as it was.  Then deletes every ``CHECKPOINT`` row from
+      ``node_history``.
+    - Drops ``embedding_hashes`` and ``vec_embeddings`` (with its shadow
+      tables), left behind by the retired semantic-search feature.
+    - Runs an FTS5 ``optimize`` on ``node_fts`` and records the segment row
+      count it leaves (:func:`axiom_graph.db.storage.optimize_fts_conn`).
+
+    Idempotent: a second run finds no ``CHECKPOINT`` rows and no dead
+    tables, and the optimize is a no-op on a merged table.  The runner
+    VACUUMs after this step commits.
+
+    Writes ``node_history`` (deletes the ``CHECKPOINT`` rows only); never
+    writes ``node_verification`` / ``node_renames``.
+
+    Args:
+        conn: Open connection inside the runner's migration transaction.
+        full_shas: Abbreviated checkpoint SHA -> full SHA.
+    """
+    from axiom_graph.db._core import _CHECKPOINTS_DDL  # noqa: PLC0415
+    from axiom_graph.db.storage import optimize_fts_conn  # noqa: PLC0415
+
+    for statement in _CHECKPOINTS_DDL:
+        conn.execute(statement)
+    written, deleted = _move_checkpoints(conn, full_shas or {})
+    logger.info("migration v6: moved %d CHECKPOINT history row(s) into %d checkpoint(s)", deleted, written)
+    dropped = _drop_dead_tables(conn)
+    if dropped:
+        logger.info("migration v6: dropped retired table(s): %s", ", ".join(dropped))
+    rows = optimize_fts_conn(conn)
+    logger.info("migration v6: optimized the full-text index (%d segment row(s))", rows)
+
+
 #: Ordered registry of migration steps, keyed by **target** version.
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migrate_v1_legacy_to_envelope,
@@ -597,7 +793,11 @@ MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     3: _migrate_v3_rescan_python_test_files,
     4: _migrate_v4_annotation_findings_store,
     5: _migrate_v5_verification_pairs,
+    6: _migrate_v6_checkpoints_and_storage,
 }
+
+#: The step after whose commit the runner VACUUMs (it frees most of the file).
+_VACUUM_AFTER = 6
 
 
 # ---------------------------------------------------------------------------
@@ -605,7 +805,12 @@ MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
 # ---------------------------------------------------------------------------
 
 
-def run_migrations(db_path: Path) -> list[int]:
+def run_migrations(
+    db_path: Path,
+    project_root: Path | None = None,
+    *,
+    warnings: list[str] | None = None,
+) -> list[int]:
     """Bring *db_path* up to :data:`CURRENT_SCHEMA_VERSION`.
 
     Invoked at the top of ``build`` (after ``init_db``).  No-op when the DB
@@ -613,8 +818,21 @@ def run_migrations(db_path: Path) -> list[int]:
     stamps ``user_version`` inside that transaction, so a crash mid-step
     rolls back and the step retries on the next run.
 
+    When v6 is pending and *project_root* is given, the legacy 12-char
+    checkpoint SHAs are expanded to full SHAs with one git call before any
+    transaction opens; without a root (it is never derived from *db_path*)
+    they stay as stored.  After v6 commits, on the runner's own connection
+    and outside any transaction, the file is VACUUMed
+    (:func:`axiom_graph.db.storage.vacuum_conn`).  A skipped vacuum (disk
+    short, DB busy) leaves the migration applied: it is logged and, when
+    *warnings* is given, appended to it naming ``axiom-graph db compact
+    --apply``.
+
     Args:
         db_path: Path to the axiom-graph SQLite database.
+        project_root: The project root (a git checkout), used only to expand
+            abbreviated checkpoint SHAs.
+        warnings: Optional list the runner appends user-facing notices to.
 
     Returns:
         The list of migration target versions applied this run (empty when
@@ -633,6 +851,7 @@ def run_migrations(db_path: Path) -> list[int]:
 
     with _connect(db_path) as peek:
         version = get_user_version(peek)
+        short_shas = _legacy_checkpoint_shas(peek) if version < _VACUUM_AFTER <= CURRENT_SCHEMA_VERSION else []
 
     if version > CURRENT_SCHEMA_VERSION:
         raise SchemaVersionError(
@@ -654,14 +873,25 @@ def run_migrations(db_path: Path) -> list[int]:
     vacuum_into(db_path, backup)
     logger.info("migrations: backed up %s -> %s", db_path.name, backup.name)
 
+    # Git runs before the write transaction, never while it holds the lock.
+    full_shas: dict[str, str] = {}
+    if short_shas and project_root is not None:
+        from axiom_graph.index.git_utils import expand_commit_prefixes  # noqa: PLC0415
+
+        full_shas = expand_commit_prefixes(Path(project_root), short_shas)
+
     applied: list[int] = []
     conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         for target in pending:
+            step = MIGRATIONS[target]
             conn.execute("BEGIN IMMEDIATE")
             try:
-                MIGRATIONS[target](conn)
+                if step is _migrate_v6_checkpoints_and_storage:
+                    step(conn, full_shas)
+                else:
+                    step(conn)
                 # user_version participates in the transaction — a rollback
                 # reverts the stamp along with the data changes.
                 conn.execute(f"PRAGMA user_version = {int(target):d}")
@@ -671,10 +901,35 @@ def run_migrations(db_path: Path) -> list[int]:
                 raise
             applied.append(target)
             logger.info("migrations: applied schema migration -> v%d", target)
+        if _VACUUM_AFTER in applied:
+            _vacuum_after_upgrade(conn, db_path, warnings)
     finally:
         conn.close()
 
     return applied
+
+
+def _vacuum_after_upgrade(conn: sqlite3.Connection, db_path: Path, warnings: list[str] | None) -> None:
+    """VACUUM the freshly upgraded DB, or report why it was skipped.
+
+    Args:
+        conn: The runner's connection, with no transaction open.
+        db_path: Path to the DB file.
+        warnings: Optional list a skip notice is appended to.
+    """
+    from axiom_graph.db.storage import vacuum_conn  # noqa: PLC0415
+
+    outcome = vacuum_conn(conn, db_path)
+    if outcome.ran:
+        logger.info("migrations: vacuumed %s after the v%d upgrade", db_path.name, _VACUUM_AFTER)
+        return
+    notice = (
+        f"schema upgrade applied, but the index file was not compacted ({outcome.skipped_reason}); "
+        "run `axiom-graph db compact --apply` to reclaim the space"
+    )
+    logger.warning("migrations: %s", notice)
+    if warnings is not None:
+        warnings.append(notice)
 
 
 __all__ = [

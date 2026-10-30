@@ -47,6 +47,12 @@ def _seed_history(
     db.insert_history_row(db_path, node_id, change_type, git_sha=git_sha, meta=meta, preserved=preserved)
 
 
+def _seed_checkpoint(db_path: Path, git_sha: str | None = None, message: str | None = None) -> None:
+    """Record a checkpoint (one checkpoints row) with a tiny sleep to keep timestamps ordered."""
+    time.sleep(0.015)
+    db.insert_checkpoint(db_path, git_sha, message=message)
+
+
 # ---------------------------------------------------------------------------
 # Tier 1 — get_history_since unit tests
 # ---------------------------------------------------------------------------
@@ -74,7 +80,7 @@ def test_get_history_since_respects_checkpoint_cutoff(db_path: Path):
     _seed_history(db_path, n.id, "CONTENT_ONLY")
 
     # Insert checkpoint
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="aaa111", preserved=True)
+    _seed_checkpoint(db_path, git_sha="aaa111")
 
     # Events after checkpoint
     _seed_history(db_path, n.id, "DESC_ONLY")
@@ -95,11 +101,11 @@ def test_get_history_since_by_sha(db_path: Path):
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
 
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="aaa111bbb", preserved=True)
+    _seed_checkpoint(db_path, git_sha="aaa111bbb")
     _seed_history(db_path, n.id, "CONTENT_ONLY")
 
     # Second checkpoint
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="ccc222ddd", preserved=True)
+    _seed_checkpoint(db_path, git_sha="ccc222ddd")
     _seed_history(db_path, n.id, "DESC_ONLY")
 
     # Query since first checkpoint
@@ -135,7 +141,7 @@ def test_get_history_since_sha_takes_priority_over_timestamp(db_path: Path):
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
 
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="sha111", preserved=True)
+    _seed_checkpoint(db_path, git_sha="sha111")
     _seed_history(db_path, n.id, "CONTENT_ONLY")
     _seed_history(db_path, n.id, "DESC_ONLY")
 
@@ -149,7 +155,7 @@ def test_get_history_since_empty_when_nothing_after(db_path: Path):
     """If checkpoint is the latest event, result is empty."""
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="latest", preserved=True)
+    _seed_checkpoint(db_path, git_sha="latest")
 
     rows = db.get_history_since(db_path)
     assert rows == []
@@ -172,7 +178,7 @@ def test_cmd_report_text_output(mini_project: Path, db_path: Path):
     db.upsert_node(db_path, fn2, discovery_only=False)
 
     # Checkpoint as reference point
-    _seed_history(db_path, fn1.id, "CHECKPOINT", git_sha="base00", preserved=True)
+    _seed_checkpoint(db_path, git_sha="base00")
 
     # Content change
     _seed_history(db_path, fn1.id, "CONTENT_ONLY")
@@ -292,30 +298,44 @@ def test_filter_history_rows(db_path: Path):
 # ---------------------------------------------------------------------------
 
 
+@workflow(
+    purpose="list_reference_points lists one entry per checkpoint commit (a legacy 12-char SHA folds into the "
+    "full one, newest message), then builds not already listed, each newest first; row_count is the number "
+    "of history rows recorded at that SHA, 0 for a checkpoint no build recorded"
+)
 def test_list_reference_points(db_path: Path):
-    """Checkpoints and build SHAs are listed, deduped, with checkpoint priority."""
-    # Empty DB → empty list
     assert db.list_reference_points(db_path) == []
 
-    n = _node("proj::mod::fn")
-    db.upsert_node(db_path, n, discovery_only=False, git_sha="build_sha")
-    _seed_history(
-        db_path, n.id, "CHECKPOINT", git_sha="cp_sha", meta=json.dumps({"message": "v1 release"}), preserved=True
-    )
-    # Checkpoint with same SHA as build — should not be duplicated
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="build_sha", preserved=True)
+    sha_x = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    sha_y = "b1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    sha_orphan = "c1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+
+    def ts(minute: int) -> str:
+        return f"2026-05-01T10:{minute:02d}:00.000000+00:00"
+
+    with db._connect(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO node_history (node_id, scanned_at, change_type, git_sha, preserved) VALUES (?, ?, ?, ?, 0)",
+            [
+                ("p::a", ts(1), "INITIAL", sha_x),
+                ("p::b", ts(1), "INITIAL", sha_x),
+                ("p::a", ts(3), "CONTENT_ONLY", sha_x),
+                ("p::a", ts(4), "CONTENT_ONLY", sha_y),
+                ("p::b", ts(5), "CONTENT_ONLY", sha_y),
+            ],
+        )
+        db.insert_checkpoint_conn(conn, sha_x[:12], message="legacy", created_at=ts(2))
+        db.insert_checkpoint_conn(conn, sha_x, message="full later", created_at=ts(6))
+        db.insert_checkpoint_conn(conn, sha_orphan, message="orphan", created_at=ts(7))
+        db.insert_checkpoint_conn(conn, None, message="no git", created_at=ts(8))
 
     refs = db.list_reference_points(db_path)
-    shas = [r["git_sha"] for r in refs]
 
-    # Checkpoints listed, with message
-    cp = next(r for r in refs if r["git_sha"] == "cp_sha")
-    assert cp["type"] == "checkpoint"
-    assert cp["message"] == "v1 release"
-
-    # build_sha appears once as checkpoint (not duplicated as build)
-    assert shas.count("build_sha") == 1
-    assert next(r for r in refs if r["git_sha"] == "build_sha")["type"] == "checkpoint"
+    assert [(r["git_sha"], r["type"], r["scanned_at"], r["message"], r["row_count"]) for r in refs] == [
+        (sha_orphan, "checkpoint", ts(7), "orphan", 0),
+        (sha_x, "checkpoint", ts(2), "full later", 3),
+        (sha_y, "build", ts(4), None, 2),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -330,9 +350,7 @@ def test_cmd_report_list_refs(mini_project: Path, db_path: Path):
 
     fn = _node("proj::mod::fn")
     db.upsert_node(db_path, fn, discovery_only=False, git_sha="ref_sha_1")
-    _seed_history(
-        db_path, fn.id, "CHECKPOINT", git_sha="cp_sha_2", meta=json.dumps({"message": "weekly"}), preserved=True
-    )
+    _seed_checkpoint(db_path, git_sha="cp_sha_2", message="weekly")
 
     runner = CliRunner()
     result = runner.invoke(main, ["report", "--list-refs", str(mini_project)])

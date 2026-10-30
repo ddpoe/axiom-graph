@@ -17,11 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from axiom_graph.models import AxiomNode
+from axiom_graph.models import AxiomNode, hash16
 from axiom_graph.scanners.node_hashing import HASHING_SCHEME, current_node_hashes_for_file
 
 #: The scheme the literals below were recorded under.
-RECORDED_SCHEME = "3"
+RECORDED_SCHEME = "4"
 
 BUMP_MESSAGE = (
     "hash output changed: bump HASHING_SCHEME (forces one full check) and update these literals "
@@ -53,7 +53,8 @@ PYTHON_FIXTURE = (
 DOCJSON_FIXTURE = (
     '{"title": "Fixture doc", "sections": ['
     '{"id": "intro", "heading": "Intro", "content": "The fixture introduction."}, '
-    '{"id": "usage", "heading": "Usage", "content": "Call **add** with two numbers."}'
+    '{"id": "usage", "heading": "Usage", "content": "Call **add** with two numbers."}, '
+    '{"id": "notes", "heading": "Notes", "content": ["Line one.  ", "", "", "Line two.", ""]}'
     "]}\n"
 )
 
@@ -156,16 +157,20 @@ def test_docjson_doc_and_section_hashes_are_pinned(tmp_path: Path) -> None:
         _node("proj::docs/fixture", "composite_process", "docjson_doc", "docs/fixture.docjson"),
         _node("proj::docs/fixture::intro", "atomic_process", "docjson_section", "docs/fixture.docjson"),
         _node("proj::docs/fixture::usage", "atomic_process", "docjson_section", "docs/fixture.docjson"),
+        _node("proj::docs/fixture::notes", "atomic_process", "docjson_section", "docs/fixture.docjson"),
     ]
 
     _assert_golden(
         current_node_hashes_for_file(path, nodes, tmp_path),
         {
-            "proj::docs/fixture": ("5d015e2974b7a20f", "5d015e2974b7a20f"),
+            "proj::docs/fixture": ("7f5ffb3e878cd63b", "7f5ffb3e878cd63b"),
             "proj::docs/fixture::intro": ("348a6dc8b74a399b", "348a6dc8b74a399b"),
             "proj::docs/fixture::usage": ("6f8b56a74fd3cca3", "6f8b56a74fd3cca3"),
+            # Pinned to hash16("Line one.\n\nLine two."): the layout-only noise is normalised away.
+            "proj::docs/fixture::notes": ("0dfa1e39c9b55fad", "0dfa1e39c9b55fad"),
         },
     )
+    assert hash16("Line one.\n\nLine two.") == "0dfa1e39c9b55fad"
 
 
 def test_markdown_doc_and_section_hashes_are_pinned(tmp_path: Path) -> None:

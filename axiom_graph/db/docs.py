@@ -22,20 +22,22 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from axiom_annotations import Step, task
 
-from axiom_graph.models import AxiomNode
+from axiom_graph.models import AxiomEdge, AxiomNode
 from axiom_graph.ontology import NodeType
 
 from axiom_graph.db._core import (
     _connect,
     _now_utc,
+    _row_to_edge,
     _row_to_node,
 )
 from axiom_graph.db.edges import _migrate_edges
@@ -86,6 +88,115 @@ def get_doc_ids_by_filepath(db_path: Path, file_path: str) -> list[str]:
     with _connect(db_path) as conn:
         rows = conn.execute("SELECT id FROM docs WHERE file_path = ?", (file_path,)).fetchall()
         return [r["id"] for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Edges between a doc and the rest of the graph
+# ---------------------------------------------------------------------------
+
+
+def is_doc_member(doc_id: str, node_id: str) -> bool:
+    """Whether *node_id* is *doc_id*'s own node or a section under it (``::`` DocJSON, ``#`` Markdown).
+
+    Args:
+        doc_id: The full doc node id.
+        node_id: Any node id.
+
+    Returns:
+        ``True`` for the doc node and its sections; ``docs/foo`` never takes ``docs/foo-bar``.
+    """
+    return node_id == doc_id or node_id.startswith(doc_id + "::") or node_id.startswith(doc_id + "#")
+
+
+def _doc_member_sql(col: str) -> str:
+    """SQL true when *col* names the doc bound as ``:doc`` or a section under it, as primary-key ranges."""
+    return (
+        f"({col} = :doc OR ({col} >= :doc || '::' AND {col} < :doc || ':;') "
+        f"OR ({col} >= :doc || '#' AND {col} < :doc || '$'))"
+    )
+
+
+@dataclass
+class DocEdges:
+    """The edges between a doc (its own node and every section) and the rest of the graph.
+
+    Attributes:
+        edges: The edges with an end outside the doc, de-duplicated: the
+            first hop ordered by the doc end they attach to, then each
+            further hop in traversal order.
+        internal: How many edges with both ends inside the doc the first hop
+            met and left out.
+        sections: How many section nodes the doc has.
+    """
+
+    edges: list[AxiomEdge]
+    internal: int
+    sections: int
+
+
+def doc_edges(conn: sqlite3.Connection, doc_id: str, *, direction: str = "in", depth: int = 1) -> DocEdges:
+    """Read the edges between a doc and nodes outside it, up to *depth* hops.
+
+    The first hop is one query over the doc's node and its sections (both
+    section separators, as primary-key ranges): with ``direction="in"`` and
+    ``depth=1`` it is exactly the edges into the doc from elsewhere.  Edges
+    with both ends inside the doc are counted and left out.  Further hops
+    continue from the outside nodes the first hop reached, the way
+    ``query_edges`` does, and never expand a node of the doc again.
+
+    Args:
+        conn: Open SQLite connection.
+        doc_id: The full doc node id.
+        direction: ``"in"`` / ``"out"`` / ``"both"``.
+        depth: Number of hops to traverse.
+
+    Returns:
+        :class:`DocEdges`.
+    """
+    member_in, member_out = _doc_member_sql("to_id"), _doc_member_sql("from_id")
+    where = {"in": member_in, "out": member_out}.get(direction, f"({member_in} OR {member_out})")
+    rows = conn.execute(f"SELECT * FROM edges WHERE {where} ORDER BY id", {"doc": doc_id}).fetchall()
+    sections = conn.execute(
+        f"SELECT COUNT(*) FROM nodes WHERE {_doc_member_sql('id')} AND id != :doc", {"doc": doc_id}
+    ).fetchone()[0]
+
+    internal = 0
+    first: list[AxiomEdge] = []
+    for r in rows:
+        e = _row_to_edge(r)
+        if is_doc_member(doc_id, e.from_id) and is_doc_member(doc_id, e.to_id):
+            internal += 1
+        else:
+            first.append(e)
+    # Group the first hop by the doc end each edge attaches to (stable: edge id order within it).
+    first.sort(key=lambda e: e.to_id if is_doc_member(doc_id, e.to_id) else e.from_id)
+
+    seen = {e.id for e in first}
+    collected = list(first)
+    visited = {nid for e in first for nid in (e.from_id, e.to_id) if not is_doc_member(doc_id, nid)}
+    frontier = set(visited)
+    for _ in range(depth - 1):
+        if not frontier:
+            break
+        ph = ",".join("?" * len(frontier))
+        hop: list[AxiomEdge] = []
+        if direction in ("out", "both"):
+            hop += [
+                _row_to_edge(r) for r in conn.execute(f"SELECT * FROM edges WHERE from_id IN ({ph})", list(frontier))
+            ]
+        if direction in ("in", "both"):
+            hop += [_row_to_edge(r) for r in conn.execute(f"SELECT * FROM edges WHERE to_id IN ({ph})", list(frontier))]
+        frontier = set()
+        for e in hop:
+            if e.id in seen:
+                continue
+            seen.add(e.id)
+            collected.append(e)
+            for nid in (e.from_id, e.to_id):
+                if nid not in visited and not is_doc_member(doc_id, nid):
+                    visited.add(nid)
+                    frontier.add(nid)
+    return DocEdges(edges=collected, internal=internal, sections=sections)
 
 
 # ---------------------------------------------------------------------------
@@ -1320,6 +1431,425 @@ def list_tags(db_path: Path) -> list[tuple[str, int]]:
         return [(r["tag"], r["cnt"]) for r in rows]
 
 
+#: Source values of documentation nodes (``scope='docs'`` keeps them, ``'code'`` drops them).
+_DOC_SOURCES_SQL = "('docjson', 'doc_scanner', 'json_doc_scanner')"
+
+#: FTS5 query words passed through unquoted.
+_FTS_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
+
+#: A term FTS5 takes as it stands: a bareword, optionally a prefix (``scan*``).
+_FTS_BAREWORD = re.compile(r"\w+\*?")
+
+#: Characters of context a fallback-stage snippet keeps on each side of the match.
+_LIKE_SNIPPET_CONTEXT = 100
+
+
+@dataclass
+class SearchHits:
+    """One keyword search's answer.
+
+    Attributes:
+        nodes: The matched nodes, best first, at most the requested count.
+        mode: The stage that answered: ``"fts"``, ``"like_and"`` or ``"like_or"``.
+        total: Matches in that stage before the count cap.
+        snippets: Node id -> a one-line excerpt with the match marked
+            ``>>like this<<``; filled only when snippets were asked for.
+        fts_error: SQLite's message when FTS5 rejected the query (the LIKE
+            stages then answered), else ``None``.
+        hidden: Matches the frozen-doc filter left out, counted in the
+            stage the search would have answered at without that filter
+            (0 when no filter was given or it hid nothing).
+    """
+
+    nodes: list[AxiomNode]
+    mode: str
+    total: int
+    snippets: dict[str, str] = field(default_factory=dict)
+    fts_error: str | None = None
+    hidden: int = 0
+
+
+@dataclass
+class ExactMatches:
+    """The nodes each query of a batch names exactly.
+
+    Attributes:
+        ids: Query -> the ids it names, sorted; every query is a key.
+        hidden: Query -> how many ids it names that the frozen-doc filter
+            left out; only queries that lost some are keys.
+        hidden_ids: Query -> those left-out ids, sorted; the same keys as
+            *hidden*.  A search leaves them out of its ranked stages so a
+            frozen node is counted once, in the exact block.
+    """
+
+    ids: dict[str, list[str]]
+    hidden: dict[str, int] = field(default_factory=dict)
+    hidden_ids: dict[str, list[str]] = field(default_factory=dict)
+
+
+def quote_fts_terms(query: str) -> str:
+    """Wrap each bare term FTS5 would reject, such as ``step-4``, in double quotes.
+
+    Quoted phrases, parentheses, the operators ``AND`` / ``OR`` / ``NOT`` /
+    ``NEAR``, barewords and prefixes (``scan*``) pass through unchanged, and
+    so does a term holding ``:`` (a column filter) or ``"`` (left for FTS5 to
+    judge).  A comma passes through inside ``NEAR(...)``, where it separates
+    the phrases from the distance (``NEAR(a b, 5)``); anywhere else FTS5
+    rejects it, so it becomes a space (``a, b`` is ``a  b``).  Any other term
+    becomes a phrase: ``step-4`` is ``"step-4"``, which the tokenizer reads
+    as the adjacent tokens ``step 4``; a trailing ``*`` stays a prefix
+    (``"step-4"*``).
+
+    Args:
+        query: The search string as the caller wrote it.
+
+    Returns:
+        The query with those terms quoted.
+    """
+    out: list[str] = []
+    #: One entry per open parenthesis: whether it opened a NEAR group.
+    groups: list[bool] = []
+    last_term = ""
+    i = 0
+    n = len(query)
+    while i < n:
+        ch = query[i]
+        if ch == "(":
+            groups.append(last_term == "NEAR")
+        elif ch == ")" and groups:
+            groups.pop()
+        if ch.isspace() or ch in "()":
+            out.append(ch)
+            if ch in "()":
+                last_term = ""
+            i += 1
+            continue
+        if ch == ",":
+            out.append("," if groups and groups[-1] else " ")
+            last_term = ""
+            i += 1
+            continue
+        if ch == '"':
+            # A quoted phrase runs to the next lone quote ("" is an escaped quote).
+            j = i + 1
+            while j < n:
+                if query[j] == '"':
+                    if j + 1 < n and query[j + 1] == '"':
+                        j += 2
+                        continue
+                    break
+                j += 1
+            out.append(query[i : j + 1])
+            last_term = ""
+            i = j + 1
+            continue
+        j = i
+        while j < n and not query[j].isspace() and query[j] not in '(),"':
+            j += 1
+        if j < n and query[j] == '"':
+            # A term running into a quote is malformed; leave the rest to FTS5.
+            out.append(query[i:])
+            break
+        term = query[i:j]
+        if term in _FTS_OPERATORS or _FTS_BAREWORD.fullmatch(term) or ":" in term or term.startswith("^"):
+            out.append(term)
+        else:
+            stem, star = (term[:-1], "*") if term.endswith("*") and len(term) > 1 else (term, "")
+            out.append('"' + stem + '"' + star)
+        last_term = term
+        i = j
+    return "".join(out)
+
+
+def _like_tokens(query: str) -> list[str]:
+    """The substrings the LIKE stages look for: the query's words, quotes, ``*`` and edge commas stripped, operators dropped."""
+    tokens = [t.replace('"', "").rstrip("*").strip(",") for t in query.split() if t not in _FTS_OPERATORS]
+    return [t for t in tokens if t]
+
+
+def _prefix_clause(prefixes: str | Iterable[str] | None, *, negate: bool) -> tuple[str, list[str]]:
+    """SQL matching a node id that starts with any of *prefixes*, with or without its ``project::`` part.
+
+    Args:
+        prefixes: One id prefix or several; ``None`` or empty matches nothing to filter.
+        negate: Build the exclusion (no prefix matches) instead.
+
+    Returns:
+        ``(" AND (...)", params)``, or ``("", [])`` when there is nothing to filter.
+    """
+    if prefixes is None:
+        return "", []
+    items = [prefixes] if isinstance(prefixes, str) else list(prefixes)
+    items = [p for p in items if p]
+    if not items:
+        return "", []
+    one = r"(n.id LIKE ? ESCAPE '\' OR substr(n.id, instr(n.id, '::') + 2) LIKE ? ESCAPE '\')"
+    params: list[str] = []
+    for p in items:
+        pattern = _like_escape(p) + "%"
+        params += [pattern, pattern]
+    clause = " OR ".join([one] * len(items))
+    return (f" AND NOT ({clause})" if negate else f" AND ({clause})"), params
+
+
+#: Every node id of the docs named by a JSON array parameter: each doc's own
+#: node and the ids under it (``{doc}::...`` DocJSON, ``{doc}#...`` Markdown),
+#: as primary-key lookups and ranges, so ``docs/foo`` never takes ``docs/foo-bar``.
+_DOC_NODE_IDS_SQL = (
+    "WITH d(id) AS (SELECT value FROM json_each(?)) "
+    "SELECT f.id FROM d CROSS JOIN nodes f ON f.id = d.id "
+    "UNION ALL SELECT f.id FROM d CROSS JOIN nodes f ON f.id >= d.id || '::' AND f.id < d.id || ':;' "
+    "UNION ALL SELECT f.id FROM d CROSS JOIN nodes f ON f.id >= d.id || '#' AND f.id < d.id || '$'"
+)
+
+
+def _frozen_clause(frozen_doc_ids: Collection[str] | None, *, negate: bool) -> tuple[str, list[str]]:
+    """SQL matching a node of one of *frozen_doc_ids* (the doc node or a section under it), on alias ``n``.
+
+    One set-based subquery, evaluated once per statement, never a per-row
+    lookup or a filter after the ``LIMIT``.
+
+    Args:
+        frozen_doc_ids: Doc ids whose nodes are matched; ``None`` or empty
+            matches nothing to filter.
+        negate: Build the exclusion (the node is in none of them) instead.
+
+    Returns:
+        ``(" AND n.id [NOT] IN (...)", [json array])``, or ``("", [])``.
+    """
+    if not frozen_doc_ids:
+        return "", []
+    op = "NOT IN" if negate else "IN"
+    return f" AND n.id {op} ({_DOC_NODE_IDS_SQL})", [json.dumps(sorted(set(frozen_doc_ids)))]
+
+
+def _search_filters(
+    node_type: str | None,
+    scope: str | None,
+    tag: str | None,
+    prefix: str | Iterable[str] | None,
+    exclude_prefix: str | Iterable[str] | None,
+    exclude_ids: Collection[str] | None,
+    frozen_doc_ids: Collection[str] | None = None,
+) -> tuple[str, list]:
+    """The filter every search stage appends to its match condition, on the nodes alias ``n``.
+
+    Args:
+        node_type: Only nodes of this type.
+        scope: ``'code'`` / ``'docs'`` / ``None``.
+        tag: Only nodes with this tag.
+        prefix: Only ids under this prefix (or these prefixes).
+        exclude_prefix: Drop ids under this prefix (or these prefixes).
+        exclude_ids: Node ids left out.
+        frozen_doc_ids: Docs whose nodes are left out: each doc's own node
+            and every id under it (:func:`_frozen_clause`).
+
+    Returns:
+        ``(sql, params)``; *sql* is empty or a run of ``" AND ..."`` terms.
+    """
+    sql = ""
+    params: list = []
+    if node_type:
+        sql += " AND n.node_type = ?"
+        params.append(node_type)
+    if scope == "code":
+        sql += f" AND n.source NOT IN {_DOC_SOURCES_SQL}"
+    elif scope == "docs":
+        sql += f" AND n.source IN {_DOC_SOURCES_SQL}"
+    if tag:
+        sql += " AND n.id IN (SELECT node_id FROM tags WHERE tag = ?)"
+        params.append(tag)
+    for prefixes, negate in ((prefix, False), (exclude_prefix, True)):
+        clause, clause_params = _prefix_clause(prefixes, negate=negate)
+        sql += clause
+        params += clause_params
+    if exclude_ids:
+        ids = list(exclude_ids)
+        sql += f" AND n.id NOT IN ({','.join('?' * len(ids))})"
+        params += ids
+    clause, clause_params = _frozen_clause(frozen_doc_ids, negate=True)
+    return sql + clause, params + clause_params
+
+
+def _like_snippet(node: AxiomNode, tokens: list[str]) -> str:
+    """A one-line excerpt around the first token found in *node*'s body (else its summary), match marked."""
+    for text in (node.level_2 or "", node.level_1 or ""):
+        lower = text.lower()
+        for tok in tokens:
+            at = lower.find(tok.lower())
+            if at < 0:
+                continue
+            end = at + len(tok)
+            start = max(0, at - _LIKE_SNIPPET_CONTEXT)
+            stop = min(len(text), end + _LIKE_SNIPPET_CONTEXT)
+            excerpt = (
+                ("..." if start else "")
+                + text[start:at]
+                + ">>"
+                + text[at:end]
+                + "<<"
+                + text[end:stop]
+                + ("..." if stop < len(text) else "")
+            )
+            return " ".join(excerpt.split())
+    return ""
+
+
+#: Match markers FTS5 ``snippet()`` writes, chosen so no indexed text can hold them;
+#: :func:`_fts_snippet` turns them into the ``>>`` / ``<<`` the caller sees.
+_SNIP_OPEN, _SNIP_CLOSE = "\x02", "\x03"
+
+
+def _fts_snippet(row: sqlite3.Row, cols: tuple[int, ...]) -> str:
+    """The first of the row's ``snip<col>`` excerpts that marks a match (else the first), on one line, marked ``>>x<<``."""
+    excerpts = [row[f"snip{c}"] or "" for c in cols]
+    chosen = next((e for e in excerpts if _SNIP_OPEN in e), excerpts[0])
+    return " ".join(chosen.split()).replace(_SNIP_OPEN, ">>").replace(_SNIP_CLOSE, "<<")
+
+
+def fts_search_hits(
+    db_path: Path,
+    query: str,
+    level: int | None = None,
+    max_results: int = 20,
+    node_type: str | None = None,
+    scope: str | None = None,
+    tag: str | None = None,
+    *,
+    prefix: str | Iterable[str] | None = None,
+    exclude_prefix: str | Iterable[str] | None = None,
+    exclude_ids: Collection[str] | None = None,
+    snippet: bool = False,
+    frozen_doc_ids: Collection[str] | None = None,
+) -> SearchHits:
+    """Full-text search over level_1 and level_2, ranked first and broadening only when nothing matches.
+
+    Stage 1 is FTS5, in BM25 rank order, joined to ``nodes`` so every filter
+    applies before the count.  Bare terms FTS5 would reject (``step-4``) are
+    quoted first (:func:`quote_fts_terms`); a query FTS5 still rejects is
+    reported in ``fts_error`` and the LIKE stages answer it.  When stage 1
+    yields no results -- nothing matched, the filters removed every match,
+    or the query was rejected -- two LIKE stages follow:
+      Stage 2 -- AND: every word appears (precise, unranked).
+      Stage 3 -- OR: any word appears (broad, last resort, capped at 10);
+      skipped when *tag* is given.
+    Every stage applies the same filters to the whole match condition.
+
+    Args:
+        db_path: Path to the axiom-graph DB.
+        query: The search string (FTS5 syntax: phrases, ``OR``, ``NOT``, ``*``).
+        level: ``1`` or ``2`` searches only that column; ``None`` both.
+        max_results: Most nodes returned.  ``like_or`` results are further
+            capped at ``min(max_results, 10)`` because that mode is low-confidence.
+        node_type: If given, only nodes of this type.  Must name a
+            :class:`~axiom_graph.ontology.NodeType` member; this is a
+            structural type, not a source filter -- use ``scope='docs'``.
+        scope: ``'code'`` drops documentation nodes, ``'docs'`` keeps only
+            them, ``'all'`` / ``None`` keeps everything.
+        tag: Only nodes with this tag.
+        prefix: Only nodes whose id starts with this prefix (or any of
+            these prefixes), with or without the ``project::`` part.
+        exclude_prefix: Drop nodes whose id starts with this prefix (or any
+            of these), with or without the ``project::`` part.
+        exclude_ids: Node ids left out of every stage.
+        snippet: Fill ``snippets``: FTS5 ``snippet()`` in stage 1, a window
+            around the first matched word in the LIKE stages.
+        frozen_doc_ids: Docs whose nodes (the doc node and every id under
+            it) are left out of every stage, in SQL before the count and
+            the ``LIMIT``.  ``hidden`` then counts the matches left out in
+            the first stage that had any: the stage the search would have
+            answered at without this filter.  ``None`` (the default)
+            filters nothing.
+
+    Returns:
+        :class:`SearchHits`.
+
+    Raises:
+        ValueError: If ``node_type`` is not a recognised node type.
+    """
+    if node_type is not None and node_type not in NodeType.__members__:
+        raise ValueError(
+            f"Unknown node_type {node_type!r}; valid values are: "
+            f"{', '.join(NodeType.__members__)}.  node_type is a structural "
+            "type, not a source filter -- to search documentation use "
+            "scope='docs'."
+        )
+    base = (node_type, None if scope == "all" else scope, tag, prefix, exclude_prefix, exclude_ids)
+    filters, filter_params = _search_filters(*base, frozen_doc_ids)
+    # The same filters, but keeping only frozen nodes: what the exclusion hides.
+    in_frozen, in_frozen_params = _search_filters(*base)
+    clause, clause_params = _frozen_clause(frozen_doc_ids, negate=False)
+    in_frozen, in_frozen_params = in_frozen + clause, in_frozen_params + clause_params
+    hidden = 0
+
+    def _count_hidden(sql: str, params: list) -> None:
+        """Count a stage's frozen matches (*sql* takes the filter as ``{f}``), until a stage has some."""
+        nonlocal hidden
+        if frozen_doc_ids and not hidden:
+            hidden = conn.execute(sql.format(f=in_frozen), params + in_frozen_params).fetchone()[0]
+
+    quoted = quote_fts_terms(query)
+    if level == 1:
+        fts_query, snippet_cols = f"level_1 : ({quoted})", (1,)
+    elif level == 2:
+        fts_query, snippet_cols = f"level_2 : ({quoted})", (2,)
+    else:
+        # The body first, then the summary -- never the id column, which FTS5
+        # would otherwise pick whenever the id holds the match.
+        fts_query, snippet_cols = quoted, (2, 1)
+    snippet_sql = (
+        "".join(f", snippet(node_fts, {c}, char(2), char(3), '...', 24) AS snip{c}" for c in snippet_cols)
+        if snippet
+        else ""
+    )
+
+    with _connect(db_path) as conn:
+        fts_error: str | None = None
+        if quoted.strip():
+            matched = "FROM node_fts JOIN nodes n ON n.id = node_fts.id WHERE node_fts MATCH ?"
+            joined = matched + filters
+            try:
+                total = conn.execute(f"SELECT count(*) {joined}", [fts_query, *filter_params]).fetchone()[0]
+                _count_hidden(f"SELECT count(*) {matched}{{f}}", [fts_query])
+                rows = (
+                    conn.execute(
+                        f"SELECT n.*{snippet_sql} {joined} ORDER BY node_fts.rank LIMIT ?",
+                        [fts_query, *filter_params, max_results],
+                    ).fetchall()
+                    if total
+                    else []
+                )
+            except sqlite3.OperationalError as exc:
+                logger.debug("fts_search_hits: FTS rejected %r: %s", fts_query, exc)
+                fts_error = str(exc)
+                total, rows = 0, []
+            if rows:
+                snippets = {r["id"]: _fts_snippet(r, snippet_cols) for r in rows} if snippet else {}
+                return SearchHits([_row_to_node(r) for r in rows], "fts", total, snippets, hidden=hidden)
+
+        tokens = _like_tokens(query)
+        if not tokens:
+            return SearchHits([], "fts", 0, fts_error=fts_error, hidden=hidden)
+
+        def _like(clauses: str, cap: int, mode: str) -> SearchHits:
+            params = [f"%{t}%" for t in tokens for _ in (0, 1)]
+            rows = conn.execute(
+                f"SELECT n.* FROM nodes n WHERE ({clauses}){filters}", params + filter_params
+            ).fetchall()
+            _count_hidden(f"SELECT count(*) FROM nodes n WHERE ({clauses}){{f}}", params)
+            nodes = [_row_to_node(r) for r in rows[:cap]]
+            snippets = {nd.id: _like_snippet(nd, tokens) for nd in nodes} if snippet else {}
+            return SearchHits(nodes, mode, len(rows), snippets, fts_error, hidden)
+
+        term = "(n.level_1 LIKE ? OR n.level_2 LIKE ?)"
+        hits = _like(" AND ".join([term] * len(tokens)), max_results, "like_and")
+        if hits.nodes or tag:
+            return hits
+        # Capped harder than the other stages: a broad OR over common words is
+        # low-confidence, and hundreds of rows add noise rather than signal.
+        return _like(" OR ".join([term] * len(tokens)), min(max_results, 10), "like_or")
+
+
 def fts_search(
     db_path: Path,
     query: str,
@@ -1329,138 +1859,83 @@ def fts_search(
     scope: str | None = None,
     tag: str | None = None,
 ) -> tuple[list[AxiomNode], str, int]:
-    """Full-text search over level_1 and level_2.
+    """Full-text search returning ``(nodes, mode, total_found)``; see :func:`fts_search_hits`.
 
-    First tries FTS5 for ranked exact/prefix matching.  If that stage
-    yields no *results* -- because FTS5 matched nothing, because
-    ``node_type`` / ``scope`` / ``tag`` filtered every match away, or
-    because the query used non-FTS5 syntax and raised -- falls back to a
-    two-stage LIKE scan:
-      Stage 1 — AND: all tokens must appear (precise).
-      Stage 2 — OR: any token must appear (broad, last resort, capped at 10).
+    ``mode`` is one of ``"fts"``, ``"like_and"``, ``"like_or"``;
+    ``total_found`` is the count before the ``max_results`` cap.
 
-    Parameters
-    ----------
-    max_results:
-        Maximum number of nodes returned.  ``like_or`` results are further
-        capped at ``min(max_results, 10)`` because that mode is low-confidence.
-    node_type:
-        If given, only nodes of this type are returned.  Must name a
-        :class:`~axiom_graph.ontology.NodeType` member; any other value
-        raises ``ValueError`` rather than silently matching nothing.  This
-        is a structural type, not a source filter -- to restrict results to
-        documentation use ``scope='docs'``.
-    scope:
-        Filter results by source: ``'code'`` excludes docjson nodes,
-        ``'docs'`` includes only docjson nodes, ``'all'`` or ``None`` includes
-        everything.
-
-    Returns
-    -------
-    (nodes, mode, total_found)
-        ``mode`` is one of ``"fts"``, ``"like_and"``, ``"like_or"``.
-        ``total_found`` is the count before the ``max_results`` cap was applied.
-
-    Raises
-    ------
-    ValueError
-        If ``node_type`` is not a recognised node type.
+    Raises:
+        ValueError: If ``node_type`` is not a recognised node type.
     """
-    if node_type is not None and node_type not in NodeType.__members__:
-        raise ValueError(
-            f"Unknown node_type {node_type!r}; valid values are: "
-            f"{', '.join(NodeType.__members__)}.  node_type is a structural "
-            "type, not a source filter -- to search documentation use "
-            "scope='docs'."
-        )
+    hits = fts_search_hits(db_path, query, level, max_results, node_type, scope, tag)
+    return hits.nodes, hits.mode, hits.total
 
-    type_filter = " AND node_type = ?" if node_type else ""
-    type_params: list[str] = [node_type] if node_type else []
 
-    # Scope filtering
-    scope_filter = ""
-    if scope == "code":
-        scope_filter = " AND source NOT IN ('docjson', 'doc_scanner', 'json_doc_scanner')"
-    elif scope == "docs":
-        scope_filter = " AND source IN ('docjson', 'doc_scanner', 'json_doc_scanner')"
+def exact_id_matches(
+    db_path: Path,
+    queries: list[str],
+    node_type: str | None = None,
+    scope: str | None = None,
+    tag: str | None = None,
+    *,
+    prefix: str | Iterable[str] | None = None,
+    exclude_prefix: str | Iterable[str] | None = None,
+    frozen_doc_ids: Collection[str] | None = None,
+) -> ExactMatches:
+    """The node ids each query names exactly, as a full id or as a slug, case-insensitively.
 
-    # Tag post-filter helper
-    def _apply_tag_filter(conn, nodes: list[AxiomNode]) -> list[AxiomNode]:
-        if not tag:
-            return nodes
-        tagged_ids = {r["node_id"] for r in conn.execute("SELECT node_id FROM tags WHERE tag = ?", (tag,)).fetchall()}
-        return [n for n in nodes if n.id in tagged_ids]
+    A query names a node when it equals the node's id, the part after its
+    last ``::`` (a section's dot-path, a function's name), or the last
+    ``.`` / ``/`` segment of that part (``step-4`` names ``...::setup.step-4``;
+    ``getting-started`` names ``...::docs/getting-started``).  The ids are read
+    once, filtered as a search filters them.
 
-    logger.debug("fts_search: acquiring DB connection for %s", db_path)
+    Args:
+        db_path: Path to the axiom-graph DB.
+        queries: The queries, as given.
+        node_type: Only nodes of this type.
+        scope: ``'code'`` / ``'docs'`` / ``'all'`` / ``None``, as in :func:`fts_search_hits`.
+        tag: Only nodes with this tag.
+        prefix: Only ids under this prefix (or these prefixes).
+        exclude_prefix: Drop ids under this prefix (or these prefixes).
+        frozen_doc_ids: Docs whose nodes are left out, in SQL; a second
+            read driven by those docs' nodes counts what each query lost.
+            ``None`` (the default) filters nothing.
+
+    Returns:
+        :class:`ExactMatches`: query -> the ids it names, sorted (every
+        query a key), and query -> the count the frozen filter hid.
+    """
+    keys = {q: q.strip().strip('"').lower() for q in queries}
+    wanted = {k for k in keys.values() if k}
+    base = (node_type, None if scope == "all" else scope, tag, prefix, exclude_prefix, None)
+    filters, params = _search_filters(*base, frozen_doc_ids)
+
+    def _names(rows) -> dict[str, set[str]]:
+        by_key: dict[str, set[str]] = {}
+        for (node_id,) in rows:
+            low = node_id.lower()
+            tail = low.rsplit("::", 1)[-1]
+            names = {low, tail, re.split(r"[./]", tail)[-1]}
+            for name in names & wanted:
+                by_key.setdefault(name, set()).add(node_id)
+        return by_key
+
     with _connect(db_path) as conn:
-        logger.debug("fts_search: connected, preparing query")
-        if level == 1:
-            fts_query = f"level_1 : {query}"
-        elif level == 2:
-            fts_query = f"level_2 : {query}"
-        else:
-            fts_query = query
-
-        ids: list[str] = []
-        try:
-            logger.debug("fts_search: executing FTS MATCH for %r", fts_query)
-            fts_rows = conn.execute(
-                "SELECT id FROM node_fts WHERE node_fts MATCH ? ORDER BY rank",
-                (fts_query,),
-            ).fetchall()
-            ids = [r["id"] for r in fts_rows]
-            logger.debug("fts_search: FTS returned %d ids", len(ids))
-        except Exception:
-            logger.debug("fts_search: FTS failed, falling back to LIKE")
-            pass  # fall through to LIKE fallback
-
-        if ids:
-            placeholders = ",".join("?" * len(ids))
-            rows = conn.execute(
-                f"SELECT * FROM nodes WHERE id IN ({placeholders}){type_filter}{scope_filter}",
-                ids + type_params,
-            ).fetchall()
-            nodes = _apply_tag_filter(conn, [_row_to_node(r) for r in rows])
-            # Only the post-filter set decides whether this stage answered.
-            # When node_type / scope / tag removes every FTS hit the LIKE
-            # stages below still run: the ladder turns on "no results", not
-            # on "no FTS rows".
-            if nodes:
-                return nodes[:max_results], "fts", len(nodes)
-
-        tokens = [t for t in query.split() if t]
-        if not tokens:
-            return [], "fts", 0
-
-        # Stage 1 — AND: all tokens must appear
-        and_clauses = " AND ".join("(level_1 LIKE ? OR level_2 LIKE ?)" for _ in tokens)
-        and_params = [f"%{t}%" for t in tokens for _ in (0, 1)]
-        rows = conn.execute(
-            f"SELECT * FROM nodes WHERE {and_clauses}{type_filter}{scope_filter}",
-            and_params + type_params,
-        ).fetchall()
-        if rows:
-            nodes = _apply_tag_filter(conn, [_row_to_node(r) for r in rows])
-            total = len(nodes)
-            if nodes or tag:
-                return nodes[:max_results], "like_and", total
-
-        # Stage 2 — OR: any token must appear.
-        # Capped more aggressively than other modes: a broad OR across many
-        # common tokens is low-confidence and returning hundreds of rows adds
-        # noise rather than signal.
-        # When tag filter is active, skip LIKE-OR fallback — return empty instead.
-        if tag:
-            return [], "fts", 0
-        or_cap = min(max_results, 10)
-        or_clauses = " OR ".join("(level_1 LIKE ? OR level_2 LIKE ?)" for _ in tokens)
-        or_params = [f"%{t}%" for t in tokens for _ in (0, 1)]
-        rows = conn.execute(
-            f"SELECT * FROM nodes WHERE {or_clauses}{type_filter}{scope_filter}",
-            or_params + type_params,
-        ).fetchall()
-        total = len(rows)
-        return [_row_to_node(r) for r in rows[:or_cap]], "like_or", total
+        by_key = _names(conn.execute(f"SELECT n.id FROM nodes n WHERE 1 = 1{filters}", params))
+        hidden_by_key: dict[str, set[str]] = {}
+        if frozen_doc_ids:
+            # Driven by the frozen set: the rows the exclusion above dropped.
+            in_frozen, frozen_params = _frozen_clause(frozen_doc_ids, negate=False)
+            base_sql, base_params = _search_filters(*base)
+            sql = f"SELECT n.id FROM nodes n WHERE 1 = 1{in_frozen}{base_sql}"
+            hidden_by_key = _names(conn.execute(sql, frozen_params + base_params))
+    hidden_ids = {q: sorted(hidden_by_key[k]) for q, k in keys.items() if hidden_by_key.get(k)}
+    return ExactMatches(
+        {q: sorted(by_key.get(k, ())) for q, k in keys.items()},
+        {q: len(ids) for q, ids in hidden_ids.items()},
+        hidden_ids,
+    )
 
 
 def index_doc_sections_fts(db_path: Path, locations: Iterable[str] | None = None) -> int:
@@ -1535,6 +2010,10 @@ __all__ = [
     "all_doc_ids",
     "get_doc_ids_by_filepath",
     "DOCJSON_SECTION_SEP",
+    # Edges between a doc and the rest of the graph
+    "is_doc_member",
+    "DocEdges",
+    "doc_edges",
     # Doc delete
     "delete_doc_by_id",
     # Renames
@@ -1569,5 +2048,10 @@ __all__ = [
     # Tags + FTS
     "list_tags",
     "fts_search",
+    "fts_search_hits",
+    "SearchHits",
+    "quote_fts_terms",
+    "exact_id_matches",
+    "ExactMatches",
     "index_doc_sections_fts",
 ]

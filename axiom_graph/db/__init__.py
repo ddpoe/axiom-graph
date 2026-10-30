@@ -2,7 +2,7 @@
 
 Phase 4 directory restructure: the top-level ``axiom_graph.db`` name is
 the canonical import path for database operations.  Implementation is
-split across eight submodules:
+split across ten submodules:
 
 - ``_core``       — schema + connection + serdes helpers
 - ``migrations``  — versioned schema migrations (PRAGMA user_version)
@@ -13,6 +13,7 @@ split across eight submodules:
 - ``docs``        — doc metadata + doc-section node reads + FTS search
 - ``history``     — history rows + reference points
 - ``staleness``   — staleness persistence + computed queries
+- ``storage``     — file upkeep: full-text segment merge, VACUUM
 
 ``axiom_graph.index.db`` is a back-compat shim that re-exports from here.
 Callers should prefer ``from axiom_graph.db import X`` going forward.
@@ -29,6 +30,7 @@ from axiom_graph.db.findings import *  # noqa: F401,F403
 from axiom_graph.db.history import *  # noqa: F401,F403
 from axiom_graph.db.nodes import *  # noqa: F401,F403
 from axiom_graph.db.staleness import *  # noqa: F401,F403
+from axiom_graph.db.storage import *  # noqa: F401,F403
 
 # Re-export private helpers that callers import by name (star-export skips
 # names beginning with underscore).

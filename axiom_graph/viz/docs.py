@@ -10,14 +10,16 @@ import json
 import logging
 import re
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from axiom_graph.docjson import parse as json_doc_scanner
 from axiom_graph.docjson.api import get_doc_diff
-from axiom_graph.index import db, doc_ids
+from axiom_graph.index import db, doc_content, doc_ids, doc_io, doc_lock
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +114,7 @@ def query_sections_api(tags: str, match: str = "any") -> dict:
 
 @docs_router.get("/api/docs/{doc_id:path}/raw")
 def get_doc_raw(doc_id: str) -> dict:
-    """Return the raw JSON content of a DocJSON file for editing."""
+    """Return a DocJSON file for editing, each section's content decoded to its string."""
     from axiom_graph.viz import server
 
     if server._PROJECT_ROOT is None:
@@ -127,7 +129,7 @@ def get_doc_raw(doc_id: str) -> dict:
         raise HTTPException(status_code=404, detail=f"File not found: {doc_node.location}")
 
     try:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
+        data = doc_content.read_doc_json(json_path)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read doc: {exc}") from exc
 
@@ -276,7 +278,7 @@ def import_doc_json(body: _DocImportRequest) -> dict:
     if server._PROJECT_ROOT is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    data = body.doc
+    data = doc_content.decode_doc(body.doc)
 
     if not isinstance(data, dict):
         raise HTTPException(status_code=422, detail="JSON must be an object")
@@ -323,34 +325,101 @@ def import_doc_json(body: _DocImportRequest) -> dict:
     docs_dir = server._primary_docs_root()
     docs_dir.mkdir(parents=True, exist_ok=True)
     json_path = docs_dir / filename
-    # A document at this path under either extension is the same document.
-    _existing = doc_ids.existing_docjson_file(json_path.parent, doc_ids.strip_docjson_extension(json_path.name))
+    with _doc_write_locked(server._PROJECT_ROOT, json_path):
+        _refuse_existing(server._PROJECT_ROOT, json_path)
+        return _write_new_doc(server, json_path, data, docs_dir)
 
-    if _existing is not None:
-        json_path = _existing
-        try:
-            _display = json_path.relative_to(server._PROJECT_ROOT).as_posix()
-        except ValueError:
-            _display = json_path.as_posix()
-        raise HTTPException(status_code=409, detail=f"File already exists: {_display}")
 
+@contextmanager
+def _doc_write_locked(project_root: Path, json_path: Path) -> Iterator[None]:
+    """Hold *json_path*'s doc write lock for the body (``doc_io.lock_docs``).
+
+    Another holder past the lock deadline is a ``409`` saying nothing was
+    written; the body runs only once the lock is held, so a refused call
+    never touches the file or the index.
+
+    Args:
+        project_root: The project root (hosts the lock directory).
+        json_path: The DocJSON file about to be written.
+
+    Yields:
+        Nothing; the lock is held while the body runs.
+
+    Raises:
+        HTTPException: ``409`` when the lock is not taken in time.
+    """
     try:
-        json_path.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        with doc_io.lock_docs(project_root, [json_path]):
+            yield
+    except doc_lock.DocLockTimeout as exc:
+        raise HTTPException(status_code=409, detail=f"{exc} -- nothing was written") from exc
 
-        nodes, edges, doc_recs, sec_recs = json_doc_scanner.scan_single_json_doc(
-            json_path, server._PROJECT_ROOT, server._PROJECT_ID, docs_dir=docs_dir
-        )
-        for node in nodes:
-            db.upsert_node(server._db(), node)
-        for edge in edges:
-            db.upsert_edge(server._db(), edge)
-        with db._connect(server._db()) as conn:
-            for rec in doc_recs:
-                db.upsert_doc(conn, rec)
 
+def _refuse_existing(project_root: Path, json_path: Path) -> None:
+    """Raise ``409`` when a document already sits at *json_path* under either DocJSON extension.
+
+    Args:
+        project_root: The project root (for the displayed path).
+        json_path: The path a new document would be written to.
+
+    Raises:
+        HTTPException: ``409`` naming the existing file.
+    """
+    existing = doc_ids.existing_docjson_file(json_path.parent, doc_ids.strip_docjson_extension(json_path.name))
+    if existing is None:
+        return
+    try:
+        display = existing.relative_to(project_root).as_posix()
+    except ValueError:
+        display = existing.as_posix()
+    raise HTTPException(status_code=409, detail=f"File already exists: {display}")
+
+
+def _rescan_doc(server, json_path: Path, docs_dir: Path | None) -> list[dict]:
+    """Scan *json_path* and upsert its nodes, edges and doc record into the viz index.
+
+    Args:
+        server: The ``axiom_graph.viz.server`` module (globals: root, id, db).
+        json_path: The DocJSON file just written.
+        docs_dir: The docs root it lives under.
+
+    Returns:
+        The scan's section records.
+    """
+    nodes, edges, doc_recs, sec_recs = json_doc_scanner.scan_single_json_doc(
+        json_path, server._PROJECT_ROOT, server._PROJECT_ID, docs_dir=docs_dir
+    )
+    for node in nodes:
+        db.upsert_node(server._db(), node)
+    for edge in edges:
+        db.upsert_edge(server._db(), edge)
+    with db._connect(server._db()) as conn:
+        for rec in doc_recs:
+            db.upsert_doc(conn, rec)
+    return sec_recs
+
+
+def _write_new_doc(server, json_path: Path, data: dict, docs_dir: Path) -> dict:
+    """Save a new doc through ``save_doc_json`` and index it; remove the file again if either step fails.
+
+    The caller holds the doc's write lock and has checked nothing sits at
+    *json_path*.
+
+    Args:
+        server: The ``axiom_graph.viz.server`` module.
+        json_path: Where the new doc goes.
+        data: The DocJSON dict.
+        docs_dir: The docs root *json_path* lives under.
+
+    Returns:
+        ``{"ok": True, "doc_id": ..., "file_path": ...}``.
+
+    Raises:
+        HTTPException: ``500`` when the write or the index update failed.
+    """
+    try:
+        doc_io.save_doc_json(json_path, data)
+        _rescan_doc(server, json_path, docs_dir)
         rel = json_path.relative_to(server._PROJECT_ROOT).as_posix()
         _root_entry, _rel_to_root = json_doc_scanner.resolve_doc_root(json_path, server._PROJECT_ROOT, docs_dir)
         doc_id = doc_ids.derive_doc_id(server._PROJECT_ID, _root_entry, _rel_to_root)
@@ -400,16 +469,6 @@ def create_doc(body: _DocCreateRequest) -> dict:
     docs_dir = target_docs_root if not subdir_tail else (target_docs_root / subdir_tail)
     docs_dir.mkdir(parents=True, exist_ok=True)
     json_path = docs_dir / doc_ids.docjson_filename(raw_id, server._docs_extensions())
-    # A document at this path under either extension is the same document.
-    _existing = doc_ids.existing_docjson_file(docs_dir, raw_id)
-
-    if _existing is not None:
-        json_path = _existing
-        try:
-            rel_display = json_path.relative_to(server._PROJECT_ROOT).as_posix()
-        except ValueError:
-            rel_display = json_path.as_posix()
-        raise HTTPException(status_code=409, detail=f"File already exists: {rel_display}")
 
     data = {
         "title": title,
@@ -425,31 +484,11 @@ def create_doc(body: _DocCreateRequest) -> dict:
         ],
     }
 
-    try:
-        json_path.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-
-        nodes, edges, doc_recs, sec_recs = json_doc_scanner.scan_single_json_doc(
-            json_path, server._PROJECT_ROOT, server._PROJECT_ID, docs_dir=target_docs_root
-        )
-        for node in nodes:
-            db.upsert_node(server._db(), node)
-        for edge in edges:
-            db.upsert_edge(server._db(), edge)
-        with db._connect(server._db()) as conn:
-            for rec in doc_recs:
-                db.upsert_doc(conn, rec)
-
-        rel = json_path.relative_to(server._PROJECT_ROOT).as_posix()
-        _root_entry, _rel_to_root = json_doc_scanner.resolve_doc_root(json_path, server._PROJECT_ROOT, target_docs_root)
-        doc_id = doc_ids.derive_doc_id(server._PROJECT_ID, _root_entry, _rel_to_root)
-        return {"ok": True, "doc_id": doc_id, "file_path": rel}
-    except Exception as exc:
-        if json_path.exists():
-            json_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    # A document at this path under either extension is the same document;
+    # the check runs under the lock so two creates cannot both pass it.
+    with _doc_write_locked(server._PROJECT_ROOT, json_path):
+        _refuse_existing(server._PROJECT_ROOT, json_path)
+        return _write_new_doc(server, json_path, data, target_docs_root)
 
 
 @docs_router.post("/api/docs/mkdir")
@@ -680,26 +719,12 @@ def save_doc(doc_id: str, body: _DocSaveRequest) -> dict:
 
     data.pop("id", None)
 
-    try:
-        json_path.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+    from axiom_graph.index.builder import _matched_docs_dir as _mdd  # noqa: PLC0415
 
-        from axiom_graph.index.builder import _matched_docs_dir as _mdd  # noqa: PLC0415
-
-        matched_root = _mdd(json_path, server._PROJECT_ROOT)
-        nodes, edges, doc_recs, sec_recs = json_doc_scanner.scan_single_json_doc(
-            json_path, server._PROJECT_ROOT, server._PROJECT_ID, docs_dir=matched_root
-        )
-        for node in nodes:
-            db.upsert_node(server._db(), node)
-        for edge in edges:
-            db.upsert_edge(server._db(), edge)
-        with db._connect(server._db()) as conn:
-            for rec in doc_recs:
-                db.upsert_doc(conn, rec)
-
-        return {"ok": True, "sections_saved": len(sec_recs)}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    with _doc_write_locked(server._PROJECT_ROOT, json_path):
+        try:
+            doc_io.save_doc_json(json_path, data)
+            sec_recs = _rescan_doc(server, json_path, _mdd(json_path, server._PROJECT_ROOT))
+            return {"ok": True, "sections_saved": len(sec_recs)}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc

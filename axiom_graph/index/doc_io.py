@@ -10,7 +10,11 @@ multi-file write never gets weaker protection than a single-section write:
   write that patches other docs while holding its own never waits for itself.
 - :func:`save_doc_json` writes a doc dict with the one DocJSON serialisation,
   through a temp file in the same directory, ``fsync`` and ``os.replace``, so
-  a failed write leaves the old file, never a truncated one.
+  a failed write leaves the old file, never a truncated one.  It writes LF
+  bytes ending in one newline, and skips a write whose bytes are unchanged.
+
+:func:`write_text_lf` is the same LF and one-trailing-newline rule for the
+generated Markdown and JSON files (render_site pages and manifests, reports).
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from axiom_graph.index import doc_lock
+from axiom_graph.index import doc_content, doc_lock
 
 #: Attempts at ``os.replace`` on Windows, where a reader holding the target
 #: open (an editor, an indexer) makes the swap fail with ``PermissionError``.
@@ -96,39 +100,100 @@ def lock_docs(project_root: Path, doc_files: Iterable[Path], timeout: float | No
         yield
 
 
+def lf_text(text: str) -> str:
+    """Return *text* with LF line endings and exactly one trailing newline.
+
+    ``\\r\\n`` and lone ``\\r`` become ``\\n``; any run of trailing newlines
+    becomes one.  Empty text (or text of newlines only) becomes ``"\\n"``.
+
+    Args:
+        text: The file text.
+
+    Returns:
+        The text as every DocJSON and Markdown writer stores it.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
+
+
+def write_text_lf(path: Path, text: str) -> bool:
+    """Write *text* to *path* as UTF-8 with LF line endings and one trailing newline.
+
+    The bytes are :func:`lf_text` of *text*, written in binary mode so no
+    platform newline translation applies.  A file whose bytes already equal
+    them is left alone (its mtime does not move).  Used for generated
+    Markdown and JSON (render_site pages and manifests, reports); DocJSON
+    files go through :func:`save_doc_json` instead.
+
+    Args:
+        path: Target file; its directory must exist.
+        text: The file text.
+
+    Returns:
+        ``True`` when the file was written, ``False`` when it already held
+        these bytes.
+    """
+    path = Path(path)
+    data = lf_text(text).encode("utf-8")
+    try:
+        if path.read_bytes() == data:
+            return False
+    except OSError:
+        pass
+    path.write_bytes(data)
+    return True
+
+
 def dumps_doc_json(data: dict) -> str:
-    """Return the one DocJSON text serialisation: 2-space indent, UTF-8 kept, no trailing newline.
+    """Return the one DocJSON text serialisation: 2-space indent, UTF-8 kept, one trailing newline.
+
+    Every section's ``content`` is written in its canonical line-based
+    layout (:func:`axiom_graph.index.doc_content.encode_content`), whether
+    *data* holds it as the logical string or already as an array, so the
+    output is the same for a decoded and an undecoded dict.  ``json.dumps``
+    escapes every newline inside a string, so the text's only line breaks
+    are the indentation's LFs, and it ends in exactly one ``\\n``.
 
     Args:
         data: The DocJSON dict.
 
     Returns:
-        The file text.
+        The file text, exactly as :func:`save_doc_json` stores it.
     """
-    return json.dumps(data, indent=2, ensure_ascii=False)
+    return json.dumps(doc_content.encode_doc(data), indent=2, ensure_ascii=False) + "\n"
 
 
-def save_doc_json(path: Path, data: dict) -> None:
+def save_doc_json(path: Path, data: dict) -> bool:
     """Write *data* to *path* atomically: temp file in the same directory, ``fsync``, ``os.replace``.
 
-    A failure part-way leaves *path* as it was (old content, never
-    truncated) and removes the temp file.  The text is
-    :func:`dumps_doc_json`, written as :meth:`pathlib.Path.write_text`
-    writes text (UTF-8, platform newlines).  The replaced file keeps the
-    permission bits *path* had; a new file gets the ones ``open`` would give
-    it (``0o666`` less the umask).  On Windows a ``PermissionError``
-    from the swap (another process has the file open) is retried a few
-    times before it propagates.
+    The bytes are :func:`dumps_doc_json` encoded as UTF-8 and written in
+    binary mode: LF line endings on every platform and one trailing
+    newline.  When *path* already holds exactly these bytes nothing is
+    written (the file and its mtime stay as they are), so a no-op edit never
+    touches the file.  A failure part-way leaves *path* as it was (old
+    content, never truncated) and removes the temp file.  The replaced file
+    keeps the permission bits *path* had; a new file gets the ones ``open``
+    would give it (``0o666`` less the umask).  On Windows a
+    ``PermissionError`` from the swap (another process has the file open) is
+    retried a few times before it propagates.
 
     Args:
         path: Target DocJSON file; its directory must exist.
         data: The DocJSON dict.
 
+    Returns:
+        ``True`` when the file was written, ``False`` when it already held
+        these bytes.
+
     Raises:
         OSError: The write or the swap failed; *path* is unchanged.
     """
     path = Path(path)
-    text = dumps_doc_json(data)
+    payload = dumps_doc_json(data).encode("utf-8")
+    try:
+        if path.read_bytes() == payload:
+            return False
+    except FileNotFoundError:
+        pass
     try:
         existing_mode: int | None = stat.S_IMODE(os.stat(path).st_mode)
     except FileNotFoundError:
@@ -140,10 +205,10 @@ def save_doc_json(path: Path, data: dict) -> None:
     try:
         # The file object owns fd from here, so any failure below (the chmod
         # included) closes it before the temp file is removed.
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "wb") as f:
             if existing_mode is not None and os.name != "nt":
                 os.chmod(tmp_path, existing_mode)
-            f.write(text)
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
         attempts = _REPLACE_ATTEMPTS if sys.platform == "win32" else 1
@@ -161,6 +226,7 @@ def save_doc_json(path: Path, data: dict) -> None:
         except OSError:
             pass
         raise
+    return True
 
 
-__all__ = ["dumps_doc_json", "lock_docs", "save_doc_json"]
+__all__ = ["dumps_doc_json", "lf_text", "lock_docs", "save_doc_json", "write_text_lf"]

@@ -10,6 +10,7 @@ from pathlib import Path
 import click
 
 from axiom_graph.cli._core import _db_path, _echo_annotation_findings, _echo_build_summary, _require_db
+from axiom_graph.docjson import api as docjson_api
 from axiom_graph.index import builder, db
 from axiom_graph.index.status import (
     BROKEN_LINK,
@@ -516,17 +517,92 @@ def _ask_toml_reset(off_default: list[tuple[str, object, object]], project_id: s
         "To remove NOT_FOUND nodes, use `axiom-graph purge --all-not-found`."
     ),
 )
-def cmd_build(project_root: str, project_id: str | None, purge: bool) -> None:
+@click.option(
+    "--normalize-docs",
+    "normalize_docs",
+    is_flag=True,
+    default=False,
+    help=(
+        "Before the build, rewrite every DocJSON doc under the docs roots that is not in canonical form "
+        "(line-based content, LF, one trailing newline). The text, stamps and staleness are unchanged. "
+        "A plain build never rewrites a doc."
+    ),
+)
+@click.option(
+    "--check",
+    "check_only",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --normalize-docs: list the docs not in canonical form, write nothing, skip the build; "
+        "exit 1 if any, or if a doc cannot be parsed."
+    ),
+)
+@click.option(
+    "--exclude-docs",
+    "exclude_docs",
+    multiple=True,
+    type=click.Path(),
+    help=(
+        "With --normalize-docs: leave the docs in this file or directory as they are (repeatable). "
+        "A relative path resolves against the project root, not the current directory."
+    ),
+)
+@workflow(
+    purpose="Scan the project and add newly discovered nodes and edges; with --normalize-docs, first bring the "
+    "index to the running hashing scheme, then rewrite the non-canonical DocJSON docs, then build",
+    inputs="project_root, project id, purge, normalize_docs / check / exclude_docs options",
+    outputs="Build summary on stdout; with --normalize-docs the docs rewritten (or, with --check, listed)",
+)
+def cmd_build(
+    project_root: str,
+    project_id: str | None,
+    purge: bool,
+    normalize_docs: bool = False,
+    check_only: bool = False,
+    exclude_docs: tuple[str, ...] = (),
+) -> None:
     """Scan PROJECT_ROOT and add newly-discovered nodes/edges.
 
     Always runs in discovery-only mode: only new nodes are inserted,
     existing ones are untouched (staleness signals preserved).  Edges
     are always updated.
 
+    With --normalize-docs, the DocJSON docs not in canonical form are
+    rewritten first (after the index is brought to the current hashing
+    scheme, so the rewrite flags nothing); --check lists them instead.
+
     To reset all baselines, use `axiom-graph init` instead.
     """
     root = Path(project_root).resolve()
     path = _db_path(root)
+    if (check_only or exclude_docs) and not normalize_docs:
+        raise click.UsageError("--check and --exclude-docs only apply with --normalize-docs")
+    if normalize_docs:
+        口 = Step(
+            step_num=1,
+            name="Bring the index to the current hashing scheme",
+            purpose="Refresh an existing index, which re-stamps doc hashes taken under an older scheme, so the "
+            "rewrite that follows changes no baseline; skipped by --check and for a new index",
+            critical="Rewriting first would change envelope bytes under scheme-3 raw-byte baselines and flag them",
+        )
+        if not check_only and path.exists():
+            cs = lifecycle_api.compute_check_summary(path, root, upgrade=True)
+            for notice in cs.notices if cs is not None else []:
+                click.echo(f"  ! {notice}")
+
+        for excluded in exclude_docs:
+            if not (Path(excluded) if Path(excluded).is_absolute() else root / excluded).exists():
+                click.echo(f"  ! --exclude-docs {excluded}: does not exist under {root}; it excludes nothing")
+        口 = AutoStep(step_num=2, name="Rewrite the non-canonical docs")
+        normalized = docjson_api.normalize_docs(root, check=check_only, exclude=list(exclude_docs))
+        _echo_normalized(normalized, check_only)
+        if normalized.error or check_only:
+            if normalized.error or normalized.non_canonical or normalized.unreadable:
+                sys.exit(1)
+            return
+
+    口 = Step(step_num=3, name="Build", purpose="The discovery-only build and its staleness summary")
     click.echo(f"Building index for {root} (discovery-only) ...")
     summary = lifecycle_api.build_index(
         path,
@@ -546,6 +622,27 @@ def cmd_build(project_root: str, project_id: str | None, purge: bool) -> None:
             click.echo(f"  purged        : {purged} node(s) removed")
             for w in warnings:
                 click.echo(f"  ! purge: {w}")
+
+
+def _echo_normalized(result: docjson_api.NormalizeResult, check_only: bool) -> None:
+    """Print what ``build --normalize-docs`` found or rewrote.
+
+    Args:
+        result: The normalise run's result.
+        check_only: The run was ``--check``.
+    """
+    if check_only:
+        click.echo(f"{len(result.non_canonical)} of {result.checked} DocJSON doc(s) not in canonical form:")
+        shown = result.non_canonical
+    else:
+        click.echo(f"Normalised {len(result.written)} of {result.checked} DocJSON doc(s):")
+        shown = result.written
+    for rel in shown:
+        click.echo(f"  {rel}")
+    for rel in result.unreadable:
+        click.echo(f"  ! cannot parse, left as is: {rel}")
+    if result.error:
+        click.echo(result.error, err=True)
 
 
 @main.command("checkout")
@@ -686,6 +783,9 @@ def cmd_check(
         click.echo("(no nodes in index)")
         return
     cs = report.summary
+    # Upgrade notices go to stderr, so JSON output stays parseable.
+    for notice in cs.notices:
+        click.echo(f"! {notice}", err=True)
 
     口 = Step(
         step_num=3,

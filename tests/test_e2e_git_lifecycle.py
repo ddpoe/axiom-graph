@@ -94,7 +94,9 @@ def _diff(
 
 
 def _checkpoint(db_path: Path, project: Path) -> None:
-    """Insert CHECKPOINT markers on all nodes (mirrors CLI cmd_history_checkpoint)."""
+    """Record a checkpoint at HEAD the way ``history checkpoint`` does (one checkpoints row, full SHA)."""
+    from axiom_graph.lifecycle.api import record_checkpoint
+
     git_sha: str | None = None
     try:
         result = subprocess.run(
@@ -104,18 +106,10 @@ def _checkpoint(db_path: Path, project: Path) -> None:
             text=True,
             check=True,
         )
-        git_sha = result.stdout.strip()[:12]
+        git_sha = result.stdout.strip() or None
     except Exception:
         pass
-    nodes = db.all_nodes(db_path)
-    for node in nodes:
-        db.insert_history_row(
-            db_path,
-            node_id=node.id,
-            change_type="CHECKPOINT",
-            git_sha=git_sha,
-            preserved=True,
-        )
+    record_checkpoint(db_path, git_sha)
 
 
 def _find_node(db_path: Path, title: str):

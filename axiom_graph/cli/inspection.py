@@ -90,20 +90,19 @@ def history_group() -> None:
     "--node-types",
     default="atomic_process,composite_process",
     show_default=True,
-    help="Comma-separated node types to apply to.",
+    help="Deprecated and ignored: a checkpoint is one record for the whole index.",
 )
-@click.option("--message", "-m", default=None, help="Optional message stored in checkpoint meta.")
+@click.option("--message", "-m", default=None, help="Optional message stored with the checkpoint.")
 def cmd_history_checkpoint(
     project_root: str,
     node_types: str,
     message: str | None,
 ) -> None:
-    """Insert a CHECKPOINT semantic marker on qualifying nodes.
+    """Record a checkpoint: the current time and HEAD git SHA, as one record.
 
-    Records the current timestamp and HEAD git SHA as a preserved
-    CHECKPOINT row on each matching node.  No history rows are deleted;
-    the 100-row hard cap in upsert_node_conn is the only pruning
-    mechanism.
+    report and diff use the newest checkpoint as their default reference
+    point. An index from an older axiom-graph is upgraded first.
+    --node-types is accepted for old command lines and ignored.
     """
     root = Path(project_root).resolve()
     path = _require_db(root)
@@ -129,25 +128,8 @@ def cmd_history_checkpoint(
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     click.echo(f"Checkpoint set: {sha_label} ({today})")
 
-    target_types = [t.strip() for t in node_types.split(",") if t.strip()]
-    nodes = db.query_nodes(path)
-    matched = [n for n in nodes if n.node_type in target_types]
-
-    meta: str | None = None
-    if message:
-        meta = json.dumps({"message": message})
-
-    for node in matched:
-        db.insert_history_row(
-            path,
-            node_id=node.id,
-            change_type="CHECKPOINT",
-            git_sha=git_sha,
-            meta=meta,
-            preserved=True,
-        )
-
-    click.echo(f"Inserted CHECKPOINT on {len(matched)} nodes.")
+    lifecycle_api.record_checkpoint(path, git_sha, message=message, project_root=root)
+    click.echo("Recorded 1 checkpoint.")
 
 
 @history_group.command("agent-verified")

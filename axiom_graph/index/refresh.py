@@ -49,6 +49,7 @@ from axiom_annotations import AutoStep, Step, task, workflow
 from axiom_graph.index import db
 from axiom_graph.index.dependency_set import LazyDependencyGraph, dependency_targets
 from axiom_graph.index.file_state import FileObservation, files_to_rehash, observe_file, observe_files
+from axiom_graph.index.rebaseline import RestampCounts, needs_rebaseline, rebaseline_doc_hashes, stored_hashing_scheme
 from axiom_graph.index.staleness import REHASH_ALL, STALENESS_RULES, record_staleness_pass
 from axiom_graph.models import hash16
 
@@ -95,6 +96,7 @@ class RefreshResult:
     rows_written: int = 0
     structure: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     observed: dict[str, FileObservation] = field(default_factory=dict)
+    restamp: RestampCounts | None = None
 
 
 def scheme_stamp(transitive_tags: Iterable[str] | None, frozen_tags: Iterable[str] | None) -> str:
@@ -412,6 +414,7 @@ def refresh_staleness(
     renamed_ids: set[str] | None = None,
     between_passes: Callable[[], None] | None = None,
     walked: Mapping[str, FileObservation] | None = None,
+    heal_older: bool = True,
 ) -> RefreshResult:
     """Bring the stored statuses up to date with the disk and the journal.
 
@@ -438,11 +441,21 @@ def refresh_staleness(
         walked: What the caller's own walk just read (a build's discovery
             walk), location -> observation; the discovery walk reuses it
             and reads only the tracked files it does not cover.
+        heal_older: After a pass, re-stamp the DocJSON nodes it flagged whose
+            baseline is an older scheme's hash of their current text (an
+            older package wrote them after the upgrade), then recompute them
+            in a cone.  ``False`` in that cone.
 
     Returns:
         :class:`RefreshResult`.
     """
     project_root = Path(project_root).resolve()
+
+    def healed(result: RefreshResult) -> RefreshResult:
+        if not heal_older:
+            return result
+        return _heal_older_scheme_baselines(db_path, project_root, result, transitive_tags, frozen_tags)
+
     seeds = set(seed_node_ids)
     forced = set(seed_locations)
 
@@ -487,6 +500,17 @@ def refresh_staleness(
             ),
             started,
         )
+    from axiom_graph.scanners.node_hashing import HASHING_SCHEME  # noqa: PLC0415
+
+    restamp = None
+    from_scheme = stored_hashing_scheme(stored_stamp)
+    if needs_rebaseline(from_scheme, HASHING_SCHEME):
+        # Every mode, before any status under the new scheme is stored: a
+        # cone of a write tool compares new hashes too.  Idempotent, so the
+        # cones before the next full pass (which writes the stamp) repeat it
+        # harmlessly.
+        口 = AutoStep(step_num=2, name="Re-stamp doc hashes from an older hashing scheme")
+        restamp = rebaseline_doc_hashes(db_path, project_root, from_scheme, HASHING_SCHEME)
     cold = stored_stamp != stamp or watermark_raw is None
     stopped = [p for p in absorbed if not p.carried]
     carried_ids = {nid for p in absorbed if p.carried for nid in p.ids}
@@ -510,7 +534,7 @@ def refresh_staleness(
             else "no watermark"
         )
         logger.info("staleness refresh: %s (%s)", MODE_FULL, reason)
-        口 = AutoStep(step_num=2, name="Full pass")
+        口 = AutoStep(step_num=3, name="Full pass")
         refreshed = _full_refresh(
             db_path,
             project_root,
@@ -521,189 +545,209 @@ def refresh_staleness(
             between_passes,
             absorbed=[p.token for p in absorbed],
         )
-        return _logged(refreshed, started)
-
-    watermark = int(watermark_raw or 0)
-    with db._connect(db_path) as conn:
-        if discover:
-            口 = Step(
-                step_num=3,
-                name="Discovery walk and journal",
-                purpose="Fingerprint every tracked file and compare it with the fingerprint its last re-hash read; read "
-                "the journal rows past the watermark",
-                outputs="the files to re-hash, the changed nodes, the last journal id read",
-            )
-            locations = tracked_locations_conn(conn)
-            if walked:
-                observed = {
-                    loc: walked[loc] if loc in walked else observe_file(project_root, loc)
-                    for loc in dict.fromkeys(locations)
-                }
-            else:
-                observed = observe_files(project_root, locations)
-            records = db.get_file_records_conn(conn)
-            reset = db.get_reset_locations_conn(conn)
-            rehash = files_to_rehash(observed, {loc: r.hashed_fp for loc, r in records.items()}, reset_locations=reset)
-            rehash |= forced & set(observed)
-            _record_unmoved_stats(conn, observed, rehash, records)
-            journal, last_id = db.read_journal_conn(conn, watermark)
-            deletion_mark_raw = db.get_index_meta_conn(conn, db.DELETION_MARK_META_KEY)
-            last_deletion = db.max_deletion_log_id_conn(conn)
-            dangling = db.unflagged_dangling_sources_conn(
-                conn, None if deletion_mark_raw is None else int(deletion_mark_raw), last_deletion
-            )
-            recovered = {nid for p in absorbed for nid in p.ids}
-            changed = journal | seeds | _ids_at(conn, rehash) | dangling | recovered
-            if not changed:
-                # Nothing to recompute: the watermark moves only when a row
-                # past it was read (an idle check writes nothing).
-                if str(last_id) != watermark_raw:
-                    db.set_index_meta_conn(conn, db.STALENESS_WATERMARK_META_KEY, str(last_id))
-                _store_deletion_mark(conn, deletion_mark_raw, last_deletion)
-                structure = db.get_file_structures_conn(conn)
-                logger.info("staleness refresh: %s (no file moved and no journal row past the watermark)", MODE_IDLE)
-                return _logged(
-                    RefreshResult(mode=MODE_IDLE, files_observed=len(observed), structure=structure, observed=observed),
-                    started,
-                )
-            scope = expand_scope(db_path, conn, changed, transitive_tags)
-            mode = MODE_INCREMENTAL
-            logger.info(
-                "staleness refresh: %s (%d files moved, %d journal rows' nodes%s%s)",
-                mode,
-                len(rehash),
-                len(journal),
-                f", re-checking {len(carried_ids)} node(s) tools refreshed since the last check"
-                if any(p.carried for p in absorbed)
-                else "",
-                f", recovering {len(stopped)} pass(es) that stopped part-way" if stopped else "",
-            )
-        else:
-            口 = Step(
-                step_num=4,
-                name="Cone of the named nodes",
-                purpose="Grow the scope from the seed nodes: read the files the scope's statuses depend on, re-hash those "
-                "whose bytes moved, take in journal rows naming them, and repeat until no new file is needed",
-                outputs="the files to re-hash, the evaluation set",
-                critical="Every file a scoped status reads is looked at, so no stored value comes from a file that "
-                "changed unseen; the watermark is never moved",
-            )
-            observed = {}
-            rehash = set()
-            seen_records: dict = {}
-            shown = seeds | _closure(conn, seeds, upward=False)
-            changed = (set(seeds) if seeds_changed else set()) | db.read_journal_for_conn(conn, watermark, shown)
-            if not seeds_changed:
-                # A read takes in the journal rows of everything its statuses
-                # read, deleted targets included, so a writer that left only a
-                # journal row cannot leave a shown status behind.
-                changed |= db.read_journal_for_conn(conn, watermark, dependency_reach(conn, shown, transitive_tags))
-            scope = expand_scope(db_path, conn, changed, transitive_tags) if changed else set()
-            needed = dependency_locations(conn, scope | shown, transitive_tags) | forced
-            reset_all = None
-            while True:
-                new = needed - set(observed)
-                if not new:
-                    break
-                fresh = observe_files(project_root, new)
-                observed.update(fresh)
-                records = db.get_file_records_conn(conn, new)
-                seen_records.update(records)
-                if reset_all is None:
-                    reset_all = db.get_reset_locations_conn(conn)
-                moved = files_to_rehash(
-                    fresh, {loc: r.hashed_fp for loc, r in records.items()}, reset_locations=reset_all
-                )
-                moved |= forced & set(fresh)
-                if cold:
-                    # No full pass has stamped this index's hashes yet: the cone
-                    # re-hashes every file it reads rather than derive from them.
-                    moved |= set(fresh)
-                if not moved:
-                    break
-                rehash |= moved
-                grown = _ids_at(conn, moved)
-                grown |= db.read_journal_for_conn(conn, watermark, grown)
-                if grown <= changed:
-                    break
-                changed |= grown
-                scope = expand_scope(db_path, conn, changed, transitive_tags)
-                needed = dependency_locations(conn, scope, transitive_tags)
-            _record_unmoved_stats(conn, observed, rehash, seen_records)
-            mode = MODE_CONE
-            last_id = None
-            deletion_mark_raw = last_deletion = None
-            logger.info("staleness refresh: %s (%d named nodes, %d files moved)", mode, len(seeds), len(rehash))
-        nodes = _nodes(conn, scope)
-
-    if not nodes:
+        refreshed = _logged(refreshed, started, restamp)
+    else:
+        watermark = int(watermark_raw or 0)
         with db._connect(db_path) as conn:
-            if absorbed:
-                # The recovered seeds name no node left: nothing to recompute.
-                # No write precedes the removal here, so take the write lock
-                # first: an entry another pass records meanwhile is kept (a
-                # recovery-only path, never a normal refresh's).
-                conn.execute("BEGIN IMMEDIATE")
-                db.close_passes_conn(conn, [p.token for p in absorbed])
-            structure = db.get_file_structures_conn(conn)
-        return _logged(
-            RefreshResult(mode=MODE_IDLE, files_observed=len(observed), structure=structure, observed=observed),
-            started,
-        )
+            if discover:
+                口 = Step(
+                    step_num=4,
+                    name="Discovery walk and journal",
+                    purpose="Fingerprint every tracked file and compare it with the fingerprint its last re-hash read; read "
+                    "the journal rows past the watermark",
+                    outputs="the files to re-hash, the changed nodes, the last journal id read",
+                )
+                locations = tracked_locations_conn(conn)
+                if walked:
+                    observed = {
+                        loc: walked[loc] if loc in walked else observe_file(project_root, loc)
+                        for loc in dict.fromkeys(locations)
+                    }
+                else:
+                    observed = observe_files(project_root, locations)
+                records = db.get_file_records_conn(conn)
+                reset = db.get_reset_locations_conn(conn)
+                rehash = files_to_rehash(
+                    observed, {loc: r.hashed_fp for loc, r in records.items()}, reset_locations=reset
+                )
+                rehash |= forced & set(observed)
+                _record_unmoved_stats(conn, observed, rehash, records)
+                journal, last_id = db.read_journal_conn(conn, watermark)
+                deletion_mark_raw = db.get_index_meta_conn(conn, db.DELETION_MARK_META_KEY)
+                last_deletion = db.max_deletion_log_id_conn(conn)
+                dangling = db.unflagged_dangling_sources_conn(
+                    conn, None if deletion_mark_raw is None else int(deletion_mark_raw), last_deletion
+                )
+                recovered = {nid for p in absorbed for nid in p.ids}
+                changed = journal | seeds | _ids_at(conn, rehash) | dangling | recovered
+                if not changed:
+                    # Nothing to recompute: the watermark moves only when a row
+                    # past it was read (an idle check writes nothing).
+                    if str(last_id) != watermark_raw:
+                        db.set_index_meta_conn(conn, db.STALENESS_WATERMARK_META_KEY, str(last_id))
+                    _store_deletion_mark(conn, deletion_mark_raw, last_deletion)
+                    structure = db.get_file_structures_conn(conn)
+                    logger.info(
+                        "staleness refresh: %s (no file moved and no journal row past the watermark)", MODE_IDLE
+                    )
+                    return _logged(
+                        RefreshResult(
+                            mode=MODE_IDLE, files_observed=len(observed), structure=structure, observed=observed
+                        ),
+                        started,
+                        restamp,
+                    )
+                scope = expand_scope(db_path, conn, changed, transitive_tags)
+                mode = MODE_INCREMENTAL
+                logger.info(
+                    "staleness refresh: %s (%d files moved, %d journal rows' nodes%s%s)",
+                    mode,
+                    len(rehash),
+                    len(journal),
+                    f", re-checking {len(carried_ids)} node(s) tools refreshed since the last check"
+                    if any(p.carried for p in absorbed)
+                    else "",
+                    f", recovering {len(stopped)} pass(es) that stopped part-way" if stopped else "",
+                )
+            else:
+                口 = Step(
+                    step_num=5,
+                    name="Cone of the named nodes",
+                    purpose="Grow the scope from the seed nodes: read the files the scope's statuses depend on, re-hash those "
+                    "whose bytes moved, take in journal rows naming them, and repeat until no new file is needed",
+                    outputs="the files to re-hash, the evaluation set",
+                    critical="Every file a scoped status reads is looked at, so no stored value comes from a file that "
+                    "changed unseen; the watermark is never moved",
+                )
+                observed = {}
+                rehash = set()
+                seen_records: dict = {}
+                shown = seeds | _closure(conn, seeds, upward=False)
+                changed = (set(seeds) if seeds_changed else set()) | db.read_journal_for_conn(conn, watermark, shown)
+                if not seeds_changed:
+                    # A read takes in the journal rows of everything its statuses
+                    # read, deleted targets included, so a writer that left only a
+                    # journal row cannot leave a shown status behind.
+                    changed |= db.read_journal_for_conn(conn, watermark, dependency_reach(conn, shown, transitive_tags))
+                scope = expand_scope(db_path, conn, changed, transitive_tags) if changed else set()
+                needed = dependency_locations(conn, scope | shown, transitive_tags) | forced
+                reset_all = None
+                while True:
+                    new = needed - set(observed)
+                    if not new:
+                        break
+                    fresh = observe_files(project_root, new)
+                    observed.update(fresh)
+                    records = db.get_file_records_conn(conn, new)
+                    seen_records.update(records)
+                    if reset_all is None:
+                        reset_all = db.get_reset_locations_conn(conn)
+                    moved = files_to_rehash(
+                        fresh, {loc: r.hashed_fp for loc, r in records.items()}, reset_locations=reset_all
+                    )
+                    moved |= forced & set(fresh)
+                    if cold:
+                        # No full pass has stamped this index's hashes yet: the cone
+                        # re-hashes every file it reads rather than derive from them.
+                        moved |= set(fresh)
+                    if not moved:
+                        break
+                    rehash |= moved
+                    grown = _ids_at(conn, moved)
+                    grown |= db.read_journal_for_conn(conn, watermark, grown)
+                    if grown <= changed:
+                        break
+                    changed |= grown
+                    scope = expand_scope(db_path, conn, changed, transitive_tags)
+                    needed = dependency_locations(conn, scope, transitive_tags)
+                _record_unmoved_stats(conn, observed, rehash, seen_records)
+                mode = MODE_CONE
+                last_id = None
+                deletion_mark_raw = last_deletion = None
+                logger.info("staleness refresh: %s (%d named nodes, %d files moved)", mode, len(seeds), len(rehash))
+            nodes = _nodes(conn, scope)
 
-    口 = AutoStep(step_num=5, name="Recorded pass over the scope")
-    passed = record_staleness_pass(
-        db_path,
-        project_root,
-        nodes,
-        transitive_tags=transitive_tags,
-        frozen_tags=frozen_tags,
-        renamed_ids=renamed_ids,
-        between_passes=between_passes,
-        rehash=rehash,
-        scope={n.id for n in nodes},
-        observed=observed,
-        open_pass=db.OpenPass(uuid.uuid4().hex, False, frozenset(changed), carried=mode == MODE_CONE),
-        prior_fingerprints={loc: r.hashed_fp for loc, r in (records if discover else seen_records).items()},
-    )
-    口 = Step(
-        step_num=6,
-        name="Close the refresh",
-        purpose="Discovery: move the watermark (past this pass's own journal rows when no other writer's row sits "
-        "among them) and the deletion mark, and remove this pass's open entry and the entries it recovered, in one "
-        "transaction",
-    )
-    with db._connect(db_path) as conn:
-        if last_id is not None:
-            db.set_index_meta_conn(
-                conn, db.STALENESS_WATERMARK_META_KEY, str(_watermark_after(conn, last_id, passed.history_ids))
+        if not nodes:
+            with db._connect(db_path) as conn:
+                if absorbed:
+                    # The recovered seeds name no node left: nothing to recompute.
+                    # No write precedes the removal here, so take the write lock
+                    # first: an entry another pass records meanwhile is kept (a
+                    # recovery-only path, never a normal refresh's).
+                    conn.execute("BEGIN IMMEDIATE")
+                    db.close_passes_conn(conn, [p.token for p in absorbed])
+                structure = db.get_file_structures_conn(conn)
+            return _logged(
+                RefreshResult(mode=MODE_IDLE, files_observed=len(observed), structure=structure, observed=observed),
+                started,
+                restamp,
             )
-        if last_deletion is not None:
-            _store_deletion_mark(conn, deletion_mark_raw, last_deletion)
-        if last_id is not None:
-            # A cone writes nothing here: it carried its seeds into the
-            # carried entry, which the next discovery refresh re-checks.
-            closing = [p.token for p in absorbed] + ([passed.open_pass] if passed.open_pass else [])
-            if closing:
-                db.close_passes_conn(conn, closing)
-        structure = db.get_file_structures_conn(conn)
-    return _logged(
-        RefreshResult(
-            mode=mode,
-            statuses=passed.statuses,
-            files_observed=len(observed),
-            files_hashed=passed.files_hashed,
-            scope_size=len(nodes),
-            rows_written=passed.rows_written,
-            structure=structure,
-            observed={**observed, **passed.observed},
-        ),
-        started,
+
+        口 = AutoStep(step_num=6, name="Recorded pass over the scope")
+        passed = record_staleness_pass(
+            db_path,
+            project_root,
+            nodes,
+            transitive_tags=transitive_tags,
+            frozen_tags=frozen_tags,
+            renamed_ids=renamed_ids,
+            between_passes=between_passes,
+            rehash=rehash,
+            scope={n.id for n in nodes},
+            observed=observed,
+            open_pass=db.OpenPass(uuid.uuid4().hex, False, frozenset(changed), carried=mode == MODE_CONE),
+            prior_fingerprints={loc: r.hashed_fp for loc, r in (records if discover else seen_records).items()},
+        )
+        口 = Step(
+            step_num=7,
+            name="Close the refresh",
+            purpose="Discovery: move the watermark (past this pass's own journal rows when no other writer's row sits "
+            "among them) and the deletion mark, and remove this pass's open entry and the entries it recovered, in one "
+            "transaction",
+        )
+        with db._connect(db_path) as conn:
+            if last_id is not None:
+                db.set_index_meta_conn(
+                    conn, db.STALENESS_WATERMARK_META_KEY, str(_watermark_after(conn, last_id, passed.history_ids))
+                )
+            if last_deletion is not None:
+                _store_deletion_mark(conn, deletion_mark_raw, last_deletion)
+            if last_id is not None:
+                # A cone writes nothing here: it carried its seeds into the
+                # carried entry, which the next discovery refresh re-checks.
+                closing = [p.token for p in absorbed] + ([passed.open_pass] if passed.open_pass else [])
+                if closing:
+                    db.close_passes_conn(conn, closing)
+            structure = db.get_file_structures_conn(conn)
+        refreshed = _logged(
+            RefreshResult(
+                mode=mode,
+                statuses=passed.statuses,
+                files_observed=len(observed),
+                files_hashed=passed.files_hashed,
+                scope_size=len(nodes),
+                rows_written=passed.rows_written,
+                structure=structure,
+                observed={**observed, **passed.observed},
+            ),
+            started,
+            restamp,
+        )
+    口 = Step(
+        step_num=8,
+        name="Heal older-scheme baselines",
+        purpose="After the full, incremental or cone pass: re-stamp the flagged DocJSON nodes whose baseline is an "
+        "older hashing scheme's hash of their current text (an older package wrote them after the upgrade), then "
+        "recompute them in a cone",
+        critical="An equal hash under one formula means identical text, so no real drift is cleared",
     )
+    return healed(refreshed)
 
 
-def _logged(result: RefreshResult, started: float) -> RefreshResult:
-    """Log the one INFO line a refresh ends with, and return *result*."""
+def _logged(result: RefreshResult, started: float, restamp: RestampCounts | None = None) -> RefreshResult:
+    """Log the one INFO line a refresh ends with, and return *result* carrying *restamp*."""
+    if restamp is not None:
+        result.restamp = restamp
     logger.info(
         "staleness refresh: %s done in %.3fs (%d files observed, %d re-hashed, scope %d nodes, %d rows written)",
         result.mode,
@@ -713,6 +757,68 @@ def _logged(result: RefreshResult, started: float) -> RefreshResult:
         result.scope_size,
         result.rows_written,
     )
+    return result
+
+
+_DOCJSON_SUFFIXES = (".docjson", ".json")
+
+
+def _heal_older_scheme_baselines(
+    db_path: Path,
+    project_root: Path,
+    result: RefreshResult,
+    transitive_tags: list[str] | None,
+    frozen_tags: list[str] | None,
+) -> RefreshResult:
+    """Re-stamp the DocJSON nodes *result* flagged whose baseline is an older scheme's hash, and recompute them.
+
+    An older package's write on an index already stamped with the new scheme
+    baselines what it writes at the older scheme's hash, and no upgrade runs
+    again to re-stamp it.  Only the files of the flagged DocJSON nodes are
+    scanned, so a healthy index pays nothing.
+
+    Args:
+        db_path: Path to the axiom-graph DB.
+        project_root: Project root directory (resolved).
+        result: The refresh's result; its statuses name the flagged nodes.
+        transitive_tags: Configured transitive tags, for the cone.
+        frozen_tags: Configured frozen tags, for the cone.
+
+    Returns:
+        *result*, its statuses updated from the cone and its ``restamp`` set
+        when anything was re-stamped.
+    """
+    from axiom_graph.scanners.node_hashing import DOCJSON_HASHING, HASHING_SCHEME  # noqa: PLC0415
+
+    flagged = [nid for nid, (own, _link, _via) in result.statuses.items() if own == "CONTENT_UPDATED"]
+    if not flagged:
+        return result
+    with db._connect(db_path) as conn:
+        locations = {loc for loc in _locations_of(conn, flagged) if loc.lower().endswith(_DOCJSON_SUFFIXES)}
+    if not locations:
+        return result
+    healed: RestampCounts | None = None
+    for older in sorted((s for s in DOCJSON_HASHING if needs_rebaseline(s, HASHING_SCHEME)), key=int):
+        counts = rebaseline_doc_hashes(db_path, project_root, older, HASHING_SCHEME, locations=locations, heal=True)
+        if counts.values_changed and (healed is None or counts.restamped > healed.restamped):
+            healed = counts
+    if healed is None:
+        return result
+    with db._connect(db_path) as conn:
+        seeds = [nid for nid in _ids_at(conn, locations) if nid in result.statuses]
+    cone = refresh_staleness(
+        db_path,
+        project_root,
+        transitive_tags=transitive_tags,
+        frozen_tags=frozen_tags,
+        discover=False,
+        seed_node_ids=seeds,
+        heal_older=False,
+    )
+    result.statuses.update(cone.statuses)
+    result.rows_written += cone.rows_written
+    if result.restamp is None:
+        result.restamp = healed
     return result
 
 

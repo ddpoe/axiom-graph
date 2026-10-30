@@ -1,4 +1,4 @@
-<!-- generated from axiom_graph::docs/consumer/get-started/use-the-cli @ 3c17f5fd0082; do not edit -->
+<!-- generated from axiom_graph::docs/consumer/get-started/use-the-cli @ 98ebc3e053a6; do not edit -->
 
 # Use the CLI
 
@@ -70,6 +70,8 @@ Done.
   staleness     : own: 1 CONTENT_UPDATED / 0 DESC_UPDATED / 0 RENAMED / 0 NOT_FOUND · link: 2 LINKED_STALE / 0 BROKEN_LINK · 412 VERIFIED
 ```
 
+`build` never rewrites a doc. To put your DocJSON files into canonical form (LF, `content` as lines, one trailing newline), run `axiom-graph build . --normalize-docs` once. `--check` with it lists the files that are not canonical and writes nothing (exit 1 if there are any, or if one cannot be parsed), and `--exclude-docs PATH` leaves a file or folder alone. This is a command-line option; the `axiom_graph_build` tool has none. See [DocJSON](../concepts/docjson.md).
+
 If your `@workflow`, `@task`, `Step` or `AutoStep` markers have problems, the report also prints `Annotation findings: N (X new, Y resolved)` and lists the new ones ([annotations](../concepts/annotations.md)).
 
 ## Explore the index: list, render, graph
@@ -111,7 +113,7 @@ The ontology must allow that edge type between the two nodes. Links from a doc s
 
 ## Check for drift
 
-`check` brings every node's status up to date, stores it, then prints a summary line and the nodes that need attention. It re-checks only the files that changed since the last check:
+`check` brings every node's status up to date, stores it, then prints a summary line and the nodes that need attention. It re-checks only the files that changed since the last check. On an index built by an older axiom-graph, `check` upgrades the index first, as `build` does:
 
 ```bash
 axiom-graph check .
@@ -194,13 +196,13 @@ axiom-graph stamps accept . myproject::docs/payments::charging
 axiom-graph stamps accept . --all
 ```
 
-`--list` shows the flagged sections and changes nothing; `--all` accepts every flagged section. `mark-clean` does not clear this flag. See [DocJSON](../concepts/docjson.md).
+`--list` shows the flagged sections and changes nothing; `--all` accepts every flagged section. Each accepted doc is saved in canonical form. `mark-clean` does not clear this flag. See [DocJSON](../concepts/docjson.md).
 
 ## Inspect change history
 
 axiom-graph keeps a history of each node's changes, tagged with the git commit ([history](../concepts/history.md)).
 
-`history checkpoint` records the current commit as a reference point on every node of the types in `--node-types` (default `atomic_process,composite_process`, every node). `--message` (`-m`) labels it. `report` starts from the latest checkpoint by default:
+`history checkpoint` records the current commit and time as one reference point for the whole index, however many nodes it holds. `--message` (`-m`) labels it. `--node-types` is still accepted so old command lines keep working, but it is ignored. An index built by an older axiom-graph is upgraded first, as `build` does. `report` starts from the latest checkpoint by default:
 
 ```bash
 axiom-graph history checkpoint -m "v2.1 release" .
@@ -239,6 +241,25 @@ The node is found by its identity, so a function nobody touched shows no changes
 ```bash
 axiom-graph history agent-verified .
 ```
+
+## Check and shrink the index file
+
+The index is one SQLite file, `.axiom_graph/graph.db`. `db stats` reports what it holds without changing anything: the file size, how many pages are free, the size of each table, the history rows by type, the number of checkpoints, the full-text index size and any `graph.db.pre-*.bak` backups beside it:
+
+```bash
+axiom-graph db stats .
+```
+
+SQLite keeps free pages inside the file instead of returning them to the disk. `db compact` merges the full-text index and then rebuilds the file so the free pages are given back. Without `--apply` it only says what it would do:
+
+```bash
+axiom-graph db compact .
+axiom-graph db compact . --apply
+```
+
+`--apply` refuses, and changes nothing, while another process is writing the index (a build, a check or a running dashboard); close it and run the command again. It needs free disk space of about the size of the index while it runs. It never deletes the `.pre-*.bak` backups that an upgrade leaves beside the index: `db stats` lists them, and you remove them yourself once you no longer need them.
+
+After an upgrade from an older axiom-graph, the first `build`, `check` or `history checkpoint` rebuilds the file to reclaim space. When there is not enough disk space for that, it skips the rebuild, keeps the upgrade and tells you to run `db compact --apply` later.
 
 ## Export the index, or share it with a worktree
 

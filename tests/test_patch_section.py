@@ -13,11 +13,11 @@ to the equivalent whole-replace.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
+from axiom_graph.index.doc_content import read_doc_json
 from axiom_graph.docjson.api import (
     axiom_graph_patch_section,
     axiom_graph_update_section,
@@ -52,7 +52,7 @@ def _raw_content(project: Path, doc_node_id: str, short_id: str) -> str:
     """Read a top-level section's raw ``content`` field straight from the JSON file."""
     db_p = _db_path(str(project))
     node = db.get_node(db_p, doc_node_id)
-    data = json.loads((project / node.location).read_text(encoding="utf-8"))
+    data = read_doc_json((project / node.location))
     sec = next(s for s in data["sections"] if s["id"] == short_id)
     return sec.get("content", "")
 

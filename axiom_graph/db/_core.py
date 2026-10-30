@@ -290,6 +290,26 @@ END""",
 
 _SCHEMA_SQL += "".join(f"\n{statement};\n" for statement in _DELETION_LOG_DDL)
 
+#: DDL of the checkpoints table (schema v6): one row per ``history
+#: checkpoint`` reference point, holding when it was taken, the HEAD SHA it
+#: was taken at (NULL outside git; a legacy checkpoint may hold a 12-char
+#: prefix) and its optional message.  Before v6 a checkpoint was one
+#: ``CHECKPOINT`` row in ``node_history`` per node; migration v6 moves them
+#: here.  References no other table, so the script stays safe to re-run on
+#: any older DB.  One statement per entry so the v6 migration can run it
+#: inside its own transaction.
+_CHECKPOINTS_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS checkpoints (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at  TEXT NOT NULL,
+    git_sha     TEXT,
+    message     TEXT
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_checkpoints_created_at ON checkpoints (created_at)",
+)
+
+_SCHEMA_SQL += "".join(f"\n{statement};\n" for statement in _CHECKPOINTS_DDL)
+
 #: ``index_meta`` key: the last ``node_deletion_log.id`` a discovery refresh consumed.
 DELETION_MARK_META_KEY = "staleness_deletion_mark"
 
@@ -802,6 +822,7 @@ __all__ = [
     "_VERIFICATION_TARGETS_DDL",
     "_FILE_STATE_DDL",
     "_DELETION_LOG_DDL",
+    "_CHECKPOINTS_DDL",
     "_SCAN_INDEX_DDL",
     "DELETION_MARK_META_KEY",
     "ensure_scan_indexes_conn",

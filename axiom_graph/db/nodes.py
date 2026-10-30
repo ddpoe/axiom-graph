@@ -1495,6 +1495,83 @@ def delete_node_by_id(
     conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
 
 
+# ---------------------------------------------------------------------------
+# Hash re-stamping (hashing-scheme upgrade)
+# ---------------------------------------------------------------------------
+
+#: Every stored copy of a node's own hash: ``(table, key column, hash column)``.
+#: A re-stamp rewrites each one that holds the node's old hash.
+_HASH_COPIES: tuple[tuple[str, str, str], ...] = (
+    ("nodes", "id", "code_hash"),
+    ("nodes", "id", "desc_hash"),
+    ("nodes", "id", "live_code_hash"),
+    ("nodes", "id", "live_desc_hash"),
+    ("docs", "id", "desc_hash"),
+    ("node_verification", "node_id", "code_hash_at"),
+    ("node_verification", "node_id", "desc_hash_at"),
+    ("node_verification_targets", "target_id", "code_hash"),
+    ("node_verification_targets", "target_id", "desc_hash"),
+)
+
+
+def get_doc_hash_rows_conn(conn: sqlite3.Connection, locations: Iterable[str] | None = None) -> list[sqlite3.Row]:
+    """Return ``(id, location, code_hash)`` of the document and document-section nodes.
+
+    Args:
+        conn: Open connection.
+        locations: Only the nodes in these project-relative files; ``None``
+            for every file.  Filtered in the query, in chunks of 500.
+
+    Returns:
+        The rows, ordered by location then id.
+    """
+    base = "SELECT id, location, code_hash FROM nodes WHERE subtype IN ('docjson', 'docjson_doc', 'docjson_section')"
+    if locations is None:
+        return conn.execute(f"{base} ORDER BY location, id").fetchall()  # noqa: S608 -- fixed text
+    locs = list(dict.fromkeys(locations))
+    rows: list[sqlite3.Row] = []
+    for start in range(0, len(locs), 500):
+        chunk = locs[start : start + 500]
+        rows.extend(
+            conn.execute(
+                f"{base} AND location IN ({','.join('?' * len(chunk))}) ORDER BY location, id",  # noqa: S608
+                chunk,
+            ).fetchall()
+        )
+    rows.sort(key=lambda r: (r["location"], r["id"]))
+    return rows
+
+
+def restamp_hashes_conn(conn: sqlite3.Connection, rewrites: Iterable[tuple[str, str, str]]) -> int:
+    """Replace a node's old hash with its new one in every stored copy that holds it.
+
+    The copies are the node's baseline and live hashes, its ``docs``
+    record, its verification snapshot, and every receipt that names it as a
+    target.  A copy holding any other hash is left alone, so the rewrite is
+    idempotent and never touches a copy taken at other content.  Statuses
+    are not written.  The caller owns the transaction.
+
+    Args:
+        conn: Open connection.
+        rewrites: ``(node_id, old_hash, new_hash)`` triples; a triple whose
+            two hashes are equal is skipped.
+
+    Returns:
+        How many stored values changed.
+    """
+    triples = [(nid, old, new) for nid, old, new in rewrites if old and new and old != new]
+    if not triples:
+        return 0
+    changed = 0
+    for table, key, column in _HASH_COPIES:
+        cur = conn.executemany(
+            f"UPDATE {table} SET {column} = ? WHERE {key} = ? AND {column} = ?",  # noqa: S608 -- fixed names
+            [(new, nid, old) for nid, old, new in triples],
+        )
+        changed += max(cur.rowcount, 0)
+    return changed
+
+
 __all__ = [
     # Hash lookups
     "get_code_hash",
@@ -1529,6 +1606,9 @@ __all__ = [
     "refresh_verification_targets_conn",
     "pin_verification_targets_conn",
     "rekey_verification_targets_conn",
+    # Hash re-stamping
+    "get_doc_hash_rows_conn",
+    "restamp_hashes_conn",
     # Upsert
     "upsert_node",
     "upsert_node_conn",

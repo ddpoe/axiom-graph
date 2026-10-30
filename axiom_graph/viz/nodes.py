@@ -588,15 +588,12 @@ def get_recent_shas() -> dict:
     if server._PROJECT_ROOT is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    with server._connect() as conn:
-        checkpoint_rows = conn.execute(
-            "SELECT DISTINCT git_sha FROM node_history WHERE change_type = 'CHECKPOINT' AND git_sha IS NOT NULL",
-        ).fetchall()
-        indexed_rows = conn.execute(
-            "SELECT DISTINCT git_sha FROM node_history WHERE git_sha IS NOT NULL",
-        ).fetchall()
-    checkpoint_shas = {r["git_sha"] for r in checkpoint_rows}
-    indexed_shas = {r["git_sha"] for r in indexed_rows}
+    # Stored SHAs may be legacy 12-char checkpoint prefixes; match them to
+    # git's full SHAs with the symmetric prefix rule the resolver uses.  Both
+    # sets come from one connection and are normalised once, not per commit.
+    checkpoint_shas, indexed_shas = db.get_commit_picker_shas(server._db())
+    is_checkpoint = db.sha_lookup(checkpoint_shas)
+    is_indexed = db.sha_lookup(indexed_shas)
 
     try:
         result = subprocess.run(
@@ -625,7 +622,7 @@ def get_recent_shas() -> dict:
         date = parts[1].strip()
         subject = parts[2].strip()
         body = parts[3].strip() if len(parts) > 3 else ""
-        is_cp = sha in checkpoint_shas
+        is_cp = is_checkpoint(sha)
         entries.append(
             {
                 "sha": sha,
@@ -634,7 +631,7 @@ def get_recent_shas() -> dict:
                 "commit_subject": subject or None,
                 "commit_body": body if body else None,
                 "is_checkpoint": is_cp,
-                "indexed": sha in indexed_shas,
+                "indexed": is_indexed(sha),
             }
         )
 

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -118,10 +119,19 @@ class NodeSource:
 # ---------------------------------------------------------------------------
 
 
+#: Header label for each search stage (part of the wire contract).
+_SEARCH_MODE_LABELS = {
+    "fts": "fts ranked",
+    "like_and": "LIKE-AND fallback",
+    "like_or": "LIKE-OR fallback (broad, low-confidence)",
+}
+
+
 def search_nodes(
     db_path: Path,
-    query: str,
+    query: str = "",
     *,
+    queries: list[str] | None = None,
     level: int | None = None,
     max_results: int = 20,
     node_type: str | None = None,
@@ -129,67 +139,183 @@ def search_nodes(
     tag: str | None = None,
     offset: int = 0,
     root: Path | None = None,
+    prefix: str | list[str] | None = None,
+    exclude_prefix: str | list[str] | None = None,
+    snippet: bool = False,
+    include_frozen: bool = False,
 ) -> str:
     """Run a keyword search over the axiom-graph index.
 
     Returns the formatted text result (the wire wrapper passes it through
     unchanged).  A three-stage fallback chain runs (FTS5 -> LIKE-AND ->
-    LIKE-OR).  Header labels for each stage are part of the wire contract.
+    LIKE-OR, :func:`~axiom_graph.db.docs.fts_search_hits`).  Header labels
+    for each stage are part of the wire contract; when FTS5 rejected the
+    query the header adds ``; FTS rejected the query: <message>``.
+
+    With *queries*, each query gets its own block, the blocks separated by
+    ``---``: a ``[query i of n: <query>]`` line, a ``[N exact matches]``
+    line and the nodes the query names by id or slug
+    (:func:`~axiom_graph.db.docs.exact_id_matches`), then the ranked
+    search with those nodes left out.
 
     With *root*, the statuses of the shown nodes are refreshed first
-    (:func:`~axiom_graph.lifecycle.api.refresh_before_read`); a shown node
-    that is not VERIFIED ends its line with ``  [STATUS, ...]`` and the
-    read's notes follow after a blank line.  The call runs on one connection.
+    (:func:`~axiom_graph.lifecycle.api.refresh_before_read`, once for a
+    batch); a shown node that is not VERIFIED ends its line with
+    ``  [STATUS, ...]`` and the read's notes follow after a blank line.
+    The call runs on one connection.
+
+    With *root* and without *include_frozen*, the nodes of docs tagged in
+    ``config.staleness.frozen_tags`` (each doc's own node and its sections)
+    are left out of every stage and of the exact matches; the doc set is
+    resolved once per call.  A header whose answer lost matches that way
+    ends with ``; N match(es) in frozen docs hidden, include_frozen=True
+    shows them``.
 
     Args:
         db_path: Path to the axiom-graph DB file.
-        query: Search string.
+        query: Search string.  Exactly one of *query* and *queries*.
+        queries: Several search strings answered in one call.
         level: ``1`` searches level_1 only; ``2`` searches level_2 only;
             ``None`` (default) searches both.
-        max_results: Maximum results to return.
+        max_results: Maximum results to return (per query in a batch).
         node_type: Optional node-type filter (raw value, no aliases).
         scope: ``"code"`` / ``"docs"`` / ``"all"``.
         tag: Optional tag filter.
         offset: Number of results to skip (default 0).
         root: Project root.  When given, the shown nodes are refreshed and
             tagged; when ``None`` the listing carries no statuses.
+        prefix: Keep only ids starting with this prefix (or any of these),
+            with or without the ``project::`` part.
+        exclude_prefix: Drop ids starting with this prefix (or any of these).
+        snippet: Add an indented excerpt, the match marked ``>>...<<``,
+            under each ranked result.
+        include_frozen: When ``False`` (the default), the nodes of docs
+            tagged in ``config.staleness.frozen_tags`` are left out of the
+            results.  When ``True`` they are included.  No-op when
+            ``frozen_tags`` is empty or *root* is ``None``.
 
     Returns:
-        Newline-delimited formatted search results.
+        Newline-delimited formatted search results, or ``ERROR: ...`` when
+        neither or both of *query* and *queries* are given.
     """
+    if queries is not None and query:
+        return "ERROR: pass query or queries, not both"
+    if queries is None and not query:
+        return "ERROR: pass query, or queries=[...]"
+    if queries is not None and not queries:
+        return "ERROR: queries list is empty"
     logger.debug(
-        "search_nodes: query=%r, max_results=%d, offset=%d",
+        "search_nodes: query=%r, queries=%s, max_results=%d, offset=%d, include_frozen=%s",
         query,
+        queries,
         max_results,
         offset,
+        include_frozen,
     )
+    filters = {
+        "node_type": node_type,
+        "scope": scope if scope != "all" else None,
+        "tag": tag,
+        "prefix": prefix,
+        "exclude_prefix": exclude_prefix,
+    }
 
     with _one_connection(db_path):
-        fetch_limit = max_results + offset
-        nodes, search_mode, total = db.fts_search(
-            db_path,
-            query,
-            level=level,
-            max_results=fetch_limit,
-            node_type=node_type,
-            scope=scope if scope != "all" else None,
-            tag=tag,
-        )
-        nodes = nodes[offset:]
-        if len(nodes) > max_results:
-            nodes = nodes[:max_results]
-        rr = _refresh_shown(db_path, root, [n.id for n in nodes])
-    result = agent.render_level_1(nodes, badges=rr.tags() if rr else None)
-    mode_labels = {
-        "fts": "fts ranked",
-        "like_and": "LIKE-AND fallback",
-        "like_or": "LIKE-OR fallback (broad, low-confidence)",
-    }
-    label = mode_labels.get(search_mode, search_mode)
-    shown = len(nodes)
-    header = f"[{shown} of {total} results -- {label}]"
-    text = f"{header}\n{result}" if result != "(no nodes)" else header
-    return _with_notes(text, rr)
+        if root is not None and not include_frozen:
+            frozen_tags = AxiomGraphConfig.load(root).staleness.frozen_tags
+            filters["frozen_doc_ids"] = sorted(db.get_doc_ids_with_tags(db_path, frozen_tags)) or None
+        if queries is None:
+            hits = db.fts_search_hits(
+                db_path, query, level=level, max_results=max_results + offset, snippet=snippet, **filters
+            )
+            hits.nodes = hits.nodes[offset : offset + max_results]
+            rr = _refresh_shown(db_path, root, [n.id for n in hits.nodes])
+            return _with_notes(_render_search(hits, rr), rr)
+
+        exact = db.exact_id_matches(db_path, queries, **filters)
+        with db._connect(db_path) as conn:
+            exact_nodes = db.get_nodes_conn(conn, sorted({i for ids in exact.ids.values() for i in ids}))
+        answers = []
+        for q in queries:
+            named = [exact_nodes[i] for i in exact.ids[q] if i in exact_nodes]
+            hits = db.fts_search_hits(
+                db_path,
+                q,
+                level=level,
+                max_results=max_results + offset,
+                snippet=snippet,
+                # A frozen node the exact block already counts as hidden is not counted again.
+                exclude_ids=[n.id for n in named] + exact.hidden_ids.get(q, []),
+                **filters,
+            )
+            hits.nodes = hits.nodes[offset : offset + max_results]
+            answers.append((q, named, hits))
+        shown = [n.id for _, named, hits in answers for n in named[:max_results] + hits.nodes]
+        rr = _refresh_shown(db_path, root, shown)
+
+    badges = rr.tags() if rr else None
+    blocks = []
+    for i, (q, named, hits) in enumerate(answers, 1):
+        count = f"{len(named)} exact match{'' if len(named) == 1 else 'es'}"
+        if len(named) > max_results:
+            count += f", first {max_results} shown"
+        count += _hidden_note(exact.hidden.get(q, 0))
+        lines = [f"[query {i} of {len(queries)}: {q}]", f"[{count}]"]
+        if named:
+            lines.append(agent.render_level_1(named[:max_results], badges=badges))
+        lines.append(_render_search(hits, rr))
+        blocks.append("\n".join(lines))
+    return _with_notes("\n\n---\n\n".join(blocks), rr)
+
+
+def _hidden_note(hidden: int) -> str:
+    """The header note for matches the frozen-doc filter hid; empty when it hid none.
+
+    Args:
+        hidden: How many matches were left out.
+
+    Returns:
+        ``"; N match(es) in frozen docs hidden, include_frozen=True shows them"``, or ``""``.
+    """
+    if not hidden:
+        return ""
+    return f"; {hidden} match{'' if hidden == 1 else 'es'} in frozen docs hidden, include_frozen=True shows them"
+
+
+def _render_search(hits, rr) -> str:
+    """Render one search answer: the count header, then one line per node with its snippet under it.
+
+    Args:
+        hits: The :class:`~axiom_graph.db.docs.SearchHits`, its nodes already paged.
+        rr: The read's refresh, or ``None`` (no status tags).
+
+    Returns:
+        The header line, then the result lines.
+    """
+    label = _SEARCH_MODE_LABELS.get(hits.mode, hits.mode)
+    if hits.fts_error:
+        label += f"; FTS rejected the query: {hits.fts_error}"
+    label += _hidden_note(hits.hidden)
+    header = f"[{len(hits.nodes)} of {hits.total} results -- {label}]"
+    if not hits.nodes:
+        return header
+    # A summary may span lines, so split the rendered listing at each node's
+    # own first line (it starts with the node's id) rather than one line per node.
+    rendered = agent.render_level_1(hits.nodes, badges=rr.tags() if rr else None).splitlines()
+    starts: list[int] = []
+    at = 0
+    for node in hits.nodes:
+        while at < len(rendered) and not rendered[at].startswith(node.id + "  "):
+            at += 1
+        starts.append(at)
+        at += 1
+    lines = [header]
+    for k, node in enumerate(hits.nodes):
+        end = starts[k + 1] if k + 1 < len(starts) else len(rendered)
+        lines.extend(rendered[starts[k] : end])
+        if hits.snippets.get(node.id):
+            lines.append(f"    {hits.snippets[node.id]}")
+    return "\n".join(lines)
 
 
 def _one_connection(db_path: Path):
@@ -359,7 +485,8 @@ def list_nodes(
         tag: Optional tag filter.
         parent_id: When set, returns one-hop ``composes`` children of this
             node; ``tag`` is ignored.
-        location: Substring filter on ``level_3_location``.
+        location: Substring filter on ``level_3_location``; ``/`` and ``\\``
+            match each other, so a Windows-style path finds the same nodes.
 
     Returns:
         List of :class:`AxiomNode` matching the filters.
@@ -372,7 +499,8 @@ def list_nodes(
         nodes = db.query_nodes(db_path, node_type=node_type, tag=tag)
 
     if location:
-        nodes = [n for n in nodes if n.level_3_location and location in n.level_3_location]
+        want = location.replace("\\", "/")
+        nodes = [n for n in nodes if n.level_3_location and want in n.level_3_location.replace("\\", "/")]
 
     return nodes
 
@@ -462,16 +590,38 @@ class _GraphSlice:
     total_edges: int
     truncated: bool
     all_ids: list[str]
+    #: For a doc node: its section count and the internal edges left out (``None`` for any other node).
+    doc: db.DocEdges | None = None
+
+
+#: Subtypes of a doc's own node: the DocJSON envelope, and the composite ``docjson`` of a Markdown doc.
+_DOC_ENVELOPE_SUBTYPES = frozenset({"docjson_doc", "docjson"})
+
+
+def _is_doc_node(node) -> bool:
+    """Whether *node* is a doc's own node (not a section), whose graph combines its sections."""
+    return node.subtype in _DOC_ENVELOPE_SUBTYPES and node.node_type == "composite_process"
 
 
 def _graph_slice(
     db_path: Path, node_id: str, direction: str, depth: int, max_results: int, offset: int
 ) -> _GraphSlice | None:
-    """Read a node and the slice of its edges a graph read shows, or ``None`` when the node is unknown."""
+    """Read a node and the slice of its edges a graph read shows, or ``None`` when the node is unknown.
+
+    For a doc node the edges are those of the doc and every one of its
+    sections (:func:`~axiom_graph.db.docs.doc_edges`), internal edges left
+    out and counted; *offset* / *max_results* page that combined list.
+    """
     node = db.get_node(db_path, node_id)
     if node is None:
         return None
-    edges = db.query_edges(db_path, node_id, direction=direction, depth=depth)
+    doc = None
+    if _is_doc_node(node):
+        with db._connect(db_path) as conn:
+            doc = db.doc_edges(conn, node_id, direction=direction, depth=depth)
+        edges = doc.edges
+    else:
+        edges = db.query_edges(db_path, node_id, direction=direction, depth=depth)
 
     total_edges = len(edges)
     edges = edges[offset:]
@@ -482,15 +632,36 @@ def _graph_slice(
     # Every node the slice names: the root, then each edge's endpoints.
     all_ids = list(dict.fromkeys([node_id, *(nid for e in edges for nid in (e.from_id, e.to_id))]))
     return _GraphSlice(
-        node=node, edges=edges, shown=len(edges), total_edges=total_edges, truncated=truncated, all_ids=all_ids
+        node=node,
+        edges=edges,
+        shown=len(edges),
+        total_edges=total_edges,
+        truncated=truncated,
+        all_ids=all_ids,
+        doc=doc,
     )
 
 
 def _render_graph_slice(sl: _GraphSlice, direction: str, node_lookup, rr) -> GraphResult:
-    """Render a graph slice with the statuses and notes of *rr* (``None``: no statuses)."""
-    rendered = agent.render_graph(
-        sl.node, sl.edges, direction=direction, node_lookup=node_lookup, badges=rr.tags() if rr else None
-    )
+    """Render a graph slice with the statuses and notes of *rr* (``None``: no statuses).
+
+    A doc node's slice renders in the doc mode (:func:`~axiom_graph.renderers.agent.render_doc_graph`).
+    """
+    badges = rr.tags() if rr else None
+    if sl.doc is not None:
+        doc_id = sl.node.id
+        rendered = agent.render_doc_graph(
+            sl.node,
+            sl.edges,
+            members=frozenset(nid for nid in sl.all_ids if db.is_doc_member(doc_id, nid)),
+            sections=sl.doc.sections,
+            internal=sl.doc.internal,
+            direction=direction,
+            node_lookup=node_lookup,
+            badges=badges,
+        )
+    else:
+        rendered = agent.render_graph(sl.node, sl.edges, direction=direction, node_lookup=node_lookup, badges=badges)
     return GraphResult(
         rendered=_with_notes(rendered, rr),
         shown=sl.shown,
@@ -745,33 +916,46 @@ def _render_source_slice(prep: _SourceSlice, rr) -> NodeSource:
 # ---------------------------------------------------------------------------
 
 
-def run_sql(db_path: Path, query: str, max_results: int = 50) -> str:
+def run_sql(db_path: Path, query: str, max_results: int = 50, max_cell_chars: int = 80) -> str:
     """Run a read-only SQL query against the axiom-graph index.
 
     Only ``SELECT`` statements are accepted.  Results are formatted as
-    an aligned table with a ``[N of M+ rows]`` header.  String values
-    longer than 80 chars are ellipsised; results are capped at
-    ``max_results + 1`` rows internally so the count header can flag
-    truncation.
+    an aligned table with a ``[N of M+ rows]`` header.  Newlines, carriage
+    returns and tabs inside a value are written as ``\\n`` / ``\\r`` /
+    ``\\t``, so each row stays on one line.  A value longer than
+    *max_cell_chars* is cut and ends with ``...``, and the header counts
+    the cut cells.  Results are capped at ``max_results + 1`` rows
+    internally so the count header can flag truncation.
+
+    A query SQLite rejects returns ``ERROR: <SQLite's message>`` followed
+    by every table and view with its columns (FTS5 shadow tables left out),
+    so the next query can be written against the real schema.
 
     Args:
         db_path: Path to the axiom-graph DB.
         query: A SELECT SQL statement to execute.
         max_results: Maximum rows to return (default 50, max 500).
+        max_cell_chars: Longest value shown in full (default 80); ``0``
+            shows every value in full.
 
     Returns:
-        Formatted table string, or an ``ERROR: ...`` sentinel on
-        non-SELECT input.
+        Formatted table string, or an ``ERROR: ...`` string on non-SELECT
+        input or a failing query.
     """
     logger.debug("run_sql: query=%r, max_results=%d", query[:80], max_results)
 
     stripped = query.strip().rstrip(";")
     if not stripped.upper().startswith("SELECT"):
         return "ERROR: Only SELECT queries are allowed."
+    if max_cell_chars < 0:
+        return "ERROR: max_cell_chars must be >= 0 (0 shows every value in full)"
     max_results = min(max_results, 500)
     conn = db.open_connection(db_path, read_only=True)
     try:
-        rows = conn.execute(stripped).fetchmany(max_results + 1)
+        try:
+            rows = conn.execute(stripped).fetchmany(max_results + 1)
+        except sqlite3.Error as exc:
+            return f"ERROR: {exc}\n\n{_schema_listing(conn)}"
         if not rows:
             return "[0 of 0 rows]\n(no rows)"
         total_fetched = len(rows)
@@ -781,17 +965,26 @@ def run_sql(db_path: Path, query: str, max_results: int = 50) -> str:
         cols = rows[0].keys()
         widths = {c: len(c) for c in cols}
         str_rows: list[dict[str, str]] = []
+        cut = 0
         for r in rows:
             sr = {}
             for c in cols:
                 val = str(r[c]) if r[c] is not None else "NULL"
-                if len(val) > 80:
-                    val = val[:77] + "..."
+                val = val.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+                if max_cell_chars and len(val) > max_cell_chars:
+                    # The "..." fits inside the limit; a limit too small for it cuts bare.
+                    val = val[: max_cell_chars - 3] + "..." if max_cell_chars > 3 else val[:max_cell_chars]
+                    cut += 1
                 sr[c] = val
                 widths[c] = max(widths[c], len(val))
             str_rows.append(sr)
         total_label = f"{total_fetched}+" if truncated else str(shown)
         count_header = f"[{shown} of {total_label} rows]"
+        if cut:
+            count_header += (
+                f"  ({cut} cell{'s' if cut != 1 else ''} cut at {max_cell_chars} chars; "
+                "max_cell_chars=0 shows every value in full)"
+            )
         col_header = "  ".join(c.ljust(widths[c]) for c in cols)
         sep = "  ".join("-" * widths[c] for c in cols)
         lines = [count_header, col_header, sep]
@@ -802,6 +995,34 @@ def run_sql(db_path: Path, query: str, max_results: int = 50) -> str:
         return "\n".join(lines)
     finally:
         conn.close()
+
+
+def _schema_listing(conn) -> str:
+    """List every table and view with its columns, one per line; FTS5 shadow tables are left out.
+
+    Args:
+        conn: An open connection to the index.
+
+    Returns:
+        ``Tables and columns:`` then ``  <name>: <col>, <col>, ...`` lines.
+    """
+    objects = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    virtual = [r["name"] for r in objects if (r["sql"] or "").upper().startswith("CREATE VIRTUAL TABLE")]
+    lines = ["Tables and columns:"]
+    for r in objects:
+        name = r["name"]
+        if any(name.startswith(v + "_") for v in virtual):
+            continue
+        try:
+            cols = [c["name"] for c in conn.execute("SELECT name FROM pragma_table_info(?)", (name,)).fetchall()]
+        except sqlite3.Error as exc:
+            # A virtual table whose module is not loaded (e.g. a retired extension) cannot be read.
+            lines.append(f"  {name}: (columns unavailable: {exc})")
+            continue
+        lines.append(f"  {name}: {', '.join(cols)}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

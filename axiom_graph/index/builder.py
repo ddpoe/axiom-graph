@@ -306,7 +306,7 @@ def build(
     口 = Step(
         step_num=2,
         name="Init DB, run migrations, and resolve the project id",
-        purpose="Ensure .axiom_graph/ dir and DB schema exist; run pending versioned schema migrations so a legacy DB upgrades in place before any scanning; resolve the project id against the one the index stores",
+        purpose="Ensure .axiom_graph/ dir and DB schema exist; run pending versioned schema migrations so a legacy DB upgrades in place before any scanning; resolve the project id against the one the index stores.  The v6 upgrade VACUUMs the file after it commits; a VACUUM it has to skip (disk short, index busy) leaves the upgrade applied and becomes a build warning naming axiom-graph db compact --apply",
         outputs="db_path, project_id",
         critical="The project id resolves --id, then axiom-graph.toml, then the index's id (stored, or for an index that predates stored ids the one prefix its nodes share), then the directory name.  A resolved id that differs from the index's id raises ProjectIdMismatchError before any scanning, so a build never indexes the project a second time under another id; an index with no id of its own records the resolved one",
     )
@@ -321,10 +321,13 @@ def build(
     # Versioned auto-migration (ADR-021): bring a legacy DB up to the
     # current schema in place, before any scanning touches it.  No-op for
     # fresh or already-current DBs.  Raises SchemaVersionError when the DB
-    # was written by a newer package (downgrade guard).
+    # was written by a newer package (downgrade guard).  The project root
+    # lets the v6 step expand legacy 12-char checkpoint SHAs; a vacuum the
+    # upgrade had to skip comes back as a build warning.
     from axiom_graph.db.migrations import run_migrations  # noqa: PLC0415
 
-    migrations_applied = run_migrations(db_path)
+    migration_warnings: list[str] = []
+    migrations_applied = run_migrations(db_path, project_root, warnings=migration_warnings)
     if migrations_applied:
         logger.info("build: applied schema migration(s): %s", migrations_applied)
 
@@ -336,7 +339,7 @@ def build(
     edges_skipped = 0
     files_scanned = 0
     files_skipped_mtime = 0
-    warnings: list[str] = []
+    warnings: list[str] = list(migration_warnings)
 
     all_nodes: list = []
     all_edges: list = []
@@ -1600,6 +1603,33 @@ def build(
     except Exception as exc:  # pragma: no cover -- report-only, never fails a build
         logger.warning("unresolved-import count failed: %s", exc)
 
+    口 = Step(
+        step_num=19,
+        name="Merge full-text segments when grown",
+        purpose="Keep node_fts's segment table within a bounded multiple of its compact size: optimize it once it "
+        "holds more than FTS_MERGE_RATIO times the rows recorded after the last optimize and at least "
+        "FTS_MERGE_MIN_ROWS, recording the new count",
+        inputs="node_fts_data row count, the post-optimize row count in index_meta",
+        outputs="node_fts merged and the new row count recorded, or nothing; a warning on failure",
+        critical="Runs after every write to node_fts in this build.  One row count decides it, never a scan of the "
+        "segments.  Never fails a build: an error becomes a warning and the next build tries again",
+    )
+    fts_merged = False
+    try:
+        with db._connect(db_path) as conn:
+            merge = db.merge_fts_if_needed_conn(conn)
+        fts_merged = merge.optimized
+        if merge.optimized:
+            logger.info(
+                "build: merged the full-text index (%d -> %d segment rows; last optimize left %s)",
+                merge.rows_before,
+                merge.rows_after,
+                merge.baseline,
+            )
+    except Exception as exc:  # the merge is upkeep; a failure leaves the index correct, only larger
+        warnings.append(f"full-text segment merge failed (the next build retries): {exc}")
+        logger.warning("full-text segment merge failed: %s", exc)
+
     elapsed = time.monotonic() - t0
     logger.info(
         "build: done (%.3fs, %d nodes written, %d skipped, %d edges, %d renamed, %d purged)",
@@ -1633,6 +1663,7 @@ def build(
         "surplus_delegate_edges": surplus_delegate_edges,
         "broken_links_flagged": broken_links_flagged,
         "doc_sections_indexed": doc_sections_indexed,
+        "fts_merged": fts_merged,
         "files_scanned": files_scanned,
         "files_skipped_mtime": files_skipped_mtime,
         "docs_skipped_mtime": docs_skipped_mtime,

@@ -691,6 +691,122 @@ def test_delete_section_is_scoped_like_a_section_write(tmp_path: Path) -> None:
         assert _dir_hook(tmp_path, "auditor", delete, {"section_id": section_id}).returncode == 2, section_id
 
 
+# ---------------------------------------------------------------------------
+# Cross-doc batch forms: add_section(sections=[{doc_id, ...}]) and
+# delete_section(section_ids=[...]) name a target per item.
+# ---------------------------------------------------------------------------
+
+ADD = "axiom_graph_add_section"
+DELETE = "axiom_graph_delete_section"
+
+# layout -> (agent, a doc it may add to, a doc it may not, parent_id its new sections need, a section leaf it owns)
+BATCH_SCOPES = {
+    "legacy": ("builder", CYCLE_DOC_ID, "proj::docs/pev/cycles/pev-2026-01-02-sibling", None, "status"),
+    "directory": ("builder", f"{CYCLE_DIR}/builder", f"{CYCLE_DIR}/review", None, "progress"),
+    "instance": ("reviewer", CHECKIN, "proj::docs/other", "review", "review.a"),
+}
+STATE_WRITERS = {"legacy": _write_state, "directory": _write_dir_state, "instance": _write_instance_state}
+
+
+@workflow(
+    purpose=(
+        "In every layout the doc-scope hook checks each target of the cross-doc batch forms: an add_section whose "
+        "top-level doc_id is in scope but one of whose items names another doc is denied naming that item, as is a "
+        "delete_section(section_ids=[...]) naming one section outside the scope; a sections or section_ids value "
+        "the hook cannot read is refused; in-scope batches pass"
+    )
+)
+@pytest.mark.parametrize("layout", ["legacy", "directory", "instance"])
+def test_cross_doc_batch_forms_check_every_target(tmp_path: Path, layout: str) -> None:
+    agent, own_doc, other_doc, parent, leaf = BATCH_SCOPES[layout]
+    STATE_WRITERS[layout](tmp_path)
+    own_sid, other_sid = f"{own_doc}::{leaf}", f"{other_doc}::{leaf}"
+
+    def item(section_id: str, doc_id=None) -> dict:
+        it: dict = {"section_id": section_id, "heading": "H"}
+        if parent:
+            it["parent_id"] = parent
+        if doc_id is not None:
+            it["doc_id"] = doc_id
+        return it
+
+    allowed = [
+        (ADD, {"doc_id": own_doc, "sections": [item("a"), item("b", own_doc)]}),
+        (ADD, {"sections": [item("a", own_doc), item("b", own_doc)]}),
+        (ADD, {"doc_id": own_doc, "sections": [item("a", "")]}),
+        (DELETE, {"section_ids": [own_sid, f"{own_sid}.child"]}),
+        (DELETE, {"section_id": "", "section_ids": [own_sid]}),
+    ]
+    for tool, tool_input in allowed:
+        result = _dir_hook(tmp_path, agent, tool, tool_input)
+        assert result.returncode == 0, (tool_input, result.stderr)
+
+    multi_line = f"{own_doc}\n{other_doc}"
+    denied = [
+        (ADD, {"doc_id": own_doc, "sections": [item("a"), item("b", other_doc)]}, "sections[1]"),
+        (ADD, {"doc_id": other_doc, "sections": [item("a", own_doc), item("b")]}, "sections[1]"),
+        (ADD, {"sections": [item("a", own_doc), item("b")]}, "sections[1]"),
+        (DELETE, {"section_ids": [own_sid, other_sid]}, "section_ids[1]"),
+        (DELETE, {"section_id": other_sid, "section_ids": [own_sid]}, "top-level section_id"),
+        # Values the hook can't read are refused, never passed.
+        (ADD, {"doc_id": own_doc, "sections": json.dumps([item("a")])}, "sections must be a JSON array"),
+        (ADD, {"doc_id": own_doc, "sections": [item("a"), "b"]}, "sections[1]"),
+        (ADD, {"doc_id": own_doc, "sections": [item("a"), item("b", "   ")]}, "sections[1]"),
+        (ADD, {"doc_id": own_doc, "sections": [item("a"), item("b", multi_line)]}, "sections[1]"),
+        (ADD, {"doc_id": own_doc, "sections": [item("a", 7)]}, "sections[0]"),
+        (DELETE, {"section_ids": own_sid}, "section_ids must be a JSON array"),
+        (DELETE, {"section_ids": [own_sid, 7]}, "section_ids[1]"),
+        (DELETE, {"section_ids": [own_sid, f"{own_sid}\n{other_sid}"]}, "section_ids[1]"),
+    ]
+    for tool, tool_input, named in denied:
+        result = _dir_hook(tmp_path, agent, tool, tool_input)
+        assert result.returncode == 2, tool_input
+        assert named in result.stderr, (tool_input, result.stderr)
+
+
+# agent -> (a doc it may add to, the parent_id its sections there need, a section it may delete)
+ROLE_BATCH_TARGETS = {
+    "architect": (f"{CYCLE_DIR}/architect", None, f"{CYCLE_DIR}/architect::problem"),
+    "builder": (f"{CYCLE_DIR}/builder", None, f"{CYCLE_DIR}/builder::build-plan"),
+    "reviewer": (f"{CYCLE_DIR}/review", None, f"{CYCLE_DIR}/review::verdict"),
+    "auditor": (f"{CYCLE_DIR}/audit", None, f"{CYCLE_DIR}/audit::progress"),
+    "doc-reviewer": (f"{CYCLE_DIR}/audit", "doc-review", f"{CYCLE_DIR}/audit::doc-review.findings"),
+}
+
+
+@workflow(
+    purpose=(
+        "Per role in a directory-layout cycle, a cross-doc batch is judged item by item, each item by its own doc and "
+        "parent: an add_section batch over the agent's own doc and its own friction group passes, one item on the "
+        "manifest or under another agent's friction group denies it, and a delete_section batch passes only when "
+        "every id is the agent's"
+    )
+)
+@pytest.mark.parametrize("agent", AGENTS)
+def test_cross_doc_batches_are_scoped_per_role(tmp_path: Path, agent: str) -> None:
+    _write_dir_state(tmp_path)
+    own_doc, parent, own_sid = ROLE_BATCH_TARGETS[agent]
+    own_item = {"doc_id": own_doc, "section_id": "a", "heading": "A", **({"parent_id": parent} if parent else {})}
+    friction = f"{CYCLE_DIR}/friction"
+    own_friction = {"doc_id": friction, "parent_id": FRICTION_GROUP[agent], "section_id": "t", "heading": "T"}
+    other_group = "builder" if agent == "reviewer" else "reviewer"
+
+    passes = _dir_hook(tmp_path, agent, ADD, {"sections": [own_item, own_friction]})
+    assert passes.returncode == 0, passes.stderr
+    for bad in (
+        {"doc_id": f"{CYCLE_DIR}/manifest", "section_id": "b", "heading": "B"},
+        {**own_friction, "parent_id": other_group},
+    ):
+        denied = _dir_hook(tmp_path, agent, ADD, {"sections": [own_item, own_friction, bad]})
+        assert denied.returncode == 2, bad
+        assert "sections[2]" in denied.stderr and "may write:" in denied.stderr, denied.stderr
+
+    assert _dir_hook(tmp_path, agent, DELETE, {"section_ids": [own_sid]}).returncode == 0
+    mixed = _dir_hook(tmp_path, agent, DELETE, {"section_ids": [own_sid, f"{CYCLE_DIR}/manifest::status"]})
+    assert mixed.returncode == 2
+    assert "section_ids[1]" in mixed.stderr
+
+
 def test_hooks_json_routes_delete_section_to_the_doc_scope_hook() -> None:
     import re
 

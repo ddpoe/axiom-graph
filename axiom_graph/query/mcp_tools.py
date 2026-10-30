@@ -31,20 +31,26 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def axiom_graph_sql(project_root: str, query: str, max_results: int = 50) -> str:
+def axiom_graph_sql(project_root: str, query: str, max_results: int = 50, max_cell_chars: int = 80) -> str:
     """Run a read-only SQL query against the axiom-graph index for debugging.
 
-    Returns results as a formatted table.  Only SELECT statements are allowed.
-    Use this for diagnostic queries against nodes, node_history, edges, tags,
-    node_verification, docs, and doc_sections tables.
+    Returns results as a formatted table, one line per row.  Only SELECT
+    statements are allowed.  Use this for diagnostic queries against nodes,
+    node_history, edges, tags, node_verification and docs.  A newline inside
+    a value is shown as ``\\n``.  A value longer than ``max_cell_chars`` is
+    cut and ends with ``...``; the header then says how many cells were cut.
+    A query SQLite rejects returns its error followed by every table and its
+    columns.
 
     Args:
         project_root: Absolute path to the indexed project.
         query: A SELECT SQL statement to execute.
         max_results: Maximum rows to return (default 50, max 500).
+        max_cell_chars: Longest value shown in full (default 80); ``0``
+            shows every value in full.
     """
     db_path = require_db(project_root)
-    return _api.run_sql(db_path, query, max_results)
+    return _api.run_sql(db_path, query, max_results, max_cell_chars)
 
 
 # ---------------------------------------------------------------------------
@@ -144,7 +150,8 @@ def axiom_graph_list(
             a module without reading the file. Tags are ignored when parent_id
             is set.
         location: File path substring filter.  Any node whose
-            ``level_3_location`` contains this string is included.
+            ``level_3_location`` contains this string is included; ``/``
+            and ``\\`` match each other.
         max_results: Maximum rows returned (default 60).  The count header
             always shows total before the cap.
         offset: Starting index for pagination (default 0).
@@ -198,6 +205,16 @@ def axiom_graph_graph(
     functions that call it.  To find call sites, ``grep`` for the name;
     ``axiom_graph_search(symbol_name)`` -> ``axiom_graph_graph(node_id,
     direction="in")`` then tells you which tests and docs cover it.
+
+    **A doc id** (in ``node_id`` or ``node_ids``) shows the edges of the doc
+    and every one of its sections in one list: ``direction="in"`` gives
+    every link into the doc from elsewhere, e.g. before deleting or
+    freezing it.  Each edge is listed under the section (or the doc node)
+    it attaches to; edges with both ends inside the doc (the doc's
+    ``composes`` edges to its sections, links between its own sections)
+    are left out, and a line under the root gives the section count and how
+    many were left out.  ``max_results`` / ``offset`` page the combined
+    list.  Any other node renders as a plain tree.
 
     Args:
         project_root: Absolute path to the indexed project.
@@ -278,20 +295,33 @@ def _format_graph(node_id: str, result: _api.GraphResult) -> str:
 
 def axiom_graph_search(
     project_root: str,
-    query: str,
+    query: str = "",
     level: int | None = None,
     max_results: int = 20,
     node_type: str | None = None,
     scope: str = "all",
     tag: str | None = None,
     offset: int = 0,
+    queries: list[str] | None = None,
+    prefix: str | list[str] | None = None,
+    exclude_prefix: str | list[str] | None = None,
+    snippet: bool = False,
+    include_frozen: bool = False,
 ) -> str:
-    """Full-text search over node names and summaries, in code and docs.
+    """Full-text search over node names, summaries and doc section bodies.
 
     Returns one line per match: ``{node_id}  {level_1 summary}``.
     A header line always reports how many results were returned and the total
     number of matches before the cap, so you can tell whether narrowing the
-    query would help.
+    query would help.  ``snippet=True`` adds an indented excerpt under each
+    match, the matched words marked ``>>like this<<``.
+
+    **Many queries in one call.**  ``queries=["step-4", "build_index", ...]``
+    answers each in its own block (blocks separated by ``---``): a
+    ``[query i of n: ...]`` line, then ``[N exact matches]`` and the nodes
+    whose id, or slug, is the query (``step-4`` names ``...::setup.step-4``;
+    a function name names the function), then the ranked search with those
+    left out.  Use it to turn a list of slugs or names into full ids.
 
     **Finding all usages of a symbol**
 
@@ -312,19 +342,22 @@ def axiom_graph_search(
     The search runs through three stages, stopping as soon as any stage
     returns results:
 
-    1. **FTS (ranked)** -- SQLite FTS5 full-text index, BM25-ranked.  A single
-       word finds every node containing that word, ordered by relevance.
-       A quoted phrase (``"scan module"``) requires both words adjacent.
+    1. **FTS (ranked)** -- SQLite FTS5 full-text index, best match first
+       (BM25).  A single word finds every node containing that word.
+       A quoted phrase (``"scan module"``) requires the words adjacent.
        A prefix (``scan*``) matches any word starting with those characters.
        Multiple unquoted words (``scan import``) require *all* words to be
-       present -- if nothing contains every term, this stage returns nothing
-       and the next stage runs.
+       present; ``OR`` between them (``"never filled" OR "own default"``)
+       requires any, ``NOT`` excludes, and parentheses group.  A bare term
+       FTS5 would reject, such as ``step-4``, is quoted for you.  If nothing
+       matches, this stage returns nothing and the next stage runs.
 
     2. **LIKE-AND fallback** -- substring scan, all tokens must appear
        somewhere in the text.  Same AND semantics as FTS but no ranking.
        Fires whenever stage 1 produced no *results* -- because it matched
-       nothing, because ``node_type`` / ``scope`` / ``tag`` filtered every
-       match away, or because the query used unsupported syntax.
+       nothing, because the filters removed every match, or because FTS5
+       rejected the query; the header then says
+       ``FTS rejected the query: <reason>``.
 
     3. **LIKE-OR fallback** -- substring scan, *any* token matches.  Broad
        and low-confidence; capped at 10 results regardless of ``max_results``.
@@ -332,13 +365,17 @@ def axiom_graph_search(
        unrelated -- a more specific single term will return better-ranked
        results from stage 1.
 
+    Every filter (``scope``, ``node_type``, ``tag``, ``prefix``,
+    ``exclude_prefix``) applies in every stage.
+
     Args:
         project_root: Absolute path to the indexed project.
         query: Search string.  A single specific term or a quoted phrase
             returns ranked results from the FTS index.  A prefix ending in
             ``*`` (e.g. ``resolv*``) matches all words sharing that root.
             Multiple space-separated terms require all of them to appear in
-            the same node.
+            the same node; join them with ``OR`` for any.  Pass ``query``
+            or ``queries``, not both.
         level: ``1`` -- search level_1 (one-line summaries) only; faster and
             less noisy when you already know the function/module name.
             ``2`` -- search level_2 (full docstrings) only; useful when
@@ -362,19 +399,35 @@ def axiom_graph_search(
         offset: Number of leading matches to skip before returning results
             (default 0).  Pair with ``max_results`` to page through a large
             result set.
+        queries: Several search strings answered in one call, one block
+            each, exact id / slug matches first (see above).
+            ``max_results`` and ``offset`` apply to each.
+        prefix: Keep only nodes whose id starts with this prefix, or any of
+            a list, with or without the ``project::`` part -- e.g.
+            ``"docs/features/"`` or ``["docs/consumer/", "docs/adrs"]``.
+        exclude_prefix: Drop nodes whose id starts with this prefix, or any
+            of a list -- e.g. ``"docs/pev/"`` to leave out run records.
+        snippet: Add an excerpt of the matching text under each result.
+        include_frozen: When ``False`` (the default), the nodes of a doc
+            tagged in ``config.staleness.frozen_tags``, its sections and
+            the doc's own node alike, are left out of every stage and of
+            the exact matches; a header whose answer lost matches that way
+            ends with ``N match(es) in frozen docs hidden,
+            include_frozen=True shows them``.  When ``True`` they are
+            included.  No-op when ``frozen_tags`` is empty.
     """
     logger.debug(
-        "axiom_graph_search: query=%r, max_results=%d, offset=%d",
+        "axiom_graph_search: query=%r, queries=%s, max_results=%d, offset=%d",
         query,
+        queries,
         max_results,
         offset,
     )
-    logger.debug("axiom_graph_search: resolving DB path for %s", project_root)
     db_path = require_db(project_root)
-    logger.debug("axiom_graph_search: DB path resolved to %s", db_path)
     return _api.search_nodes(
         db_path,
         query,
+        queries=queries,
         level=level,
         max_results=max_results,
         node_type=node_type,
@@ -382,6 +435,10 @@ def axiom_graph_search(
         tag=tag,
         offset=offset,
         root=Path(project_root).resolve(),
+        prefix=prefix,
+        exclude_prefix=exclude_prefix,
+        snippet=snippet,
+        include_frozen=include_frozen,
     )
 
 

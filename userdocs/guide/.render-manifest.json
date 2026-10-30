@@ -5,11 +5,11 @@
   },
   "concepts/docjson.md": {
     "doc_id": "axiom_graph::docs/consumer/concepts/docjson",
-    "hash": "d37736aba121"
+    "hash": "3e3396d992dd"
   },
   "concepts/history.md": {
     "doc_id": "axiom_graph::docs/consumer/concepts/history",
-    "hash": "0dc80010a27f"
+    "hash": "152d0c0c4854"
   },
   "concepts/index.md": {
     "doc_id": "axiom_graph::docs/consumer/concepts",
@@ -21,11 +21,11 @@
   },
   "concepts/staleness.md": {
     "doc_id": "axiom_graph::docs/consumer/concepts/staleness",
-    "hash": "395af2934dee"
+    "hash": "46ed92e29196"
   },
   "concepts/the-mesh.md": {
     "doc_id": "axiom_graph::docs/consumer/concepts/the-mesh",
-    "hash": "d83206c8fbfa"
+    "hash": "91f16f440c53"
   },
   "examples/docs-honesty-loop.md": {
     "doc_id": "axiom_graph::docs/consumer/examples/docs-honesty-loop",
@@ -53,7 +53,7 @@
   },
   "get-started/connect-your-agent.md": {
     "doc_id": "axiom_graph::docs/consumer/get-started/connect-your-agent",
-    "hash": "0ff4c84fa946"
+    "hash": "82124bbef4fd"
   },
   "get-started/index.md": {
     "doc_id": "axiom_graph::docs/consumer/get-started",
@@ -61,7 +61,7 @@
   },
   "get-started/use-the-cli.md": {
     "doc_id": "axiom_graph::docs/consumer/get-started/use-the-cli",
-    "hash": "3c17f5fd0082"
+    "hash": "98ebc3e053a6"
   },
   "index.md": {
     "doc_id": "axiom_graph::docs/consumer/index",

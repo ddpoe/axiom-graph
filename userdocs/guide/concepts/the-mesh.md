@@ -1,4 +1,4 @@
-<!-- generated from axiom_graph::docs/consumer/concepts/the-mesh @ d83206c8fbfa; do not edit -->
+<!-- generated from axiom_graph::docs/consumer/concepts/the-mesh @ 91f16f440c53; do not edit -->
 
 # The Mesh
 
@@ -95,7 +95,7 @@ A build keeps each existing node's stored fingerprint, so changed code shows up 
 
 To work on a piece of code, find its node, follow its edges, and read only what you need:
 
-1. Find the node. `axiom_graph_search` searches node names and summaries and returns ids.
+1. Find the node. `axiom_graph_search` searches node names, summaries and doc section text, best match first, and returns ids. `snippet=True` shows the matching text under each hit.
 2. Follow its edges. `axiom_graph_graph` lists a node's outgoing edges; `direction="in"` lists incoming ones, such as the tests that validate it and the sections that document it. `depth` follows more than one hop.
 3. Read what you picked. `axiom_graph_source` returns one node's source, and `axiom_graph_read_doc` returns doc sections.
 

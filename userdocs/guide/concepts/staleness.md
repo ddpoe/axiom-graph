@@ -1,4 +1,4 @@
-<!-- generated from axiom_graph::docs/consumer/concepts/staleness @ 395af2934dee; do not edit -->
+<!-- generated from axiom_graph::docs/consumer/concepts/staleness @ 46ed92e29196; do not edit -->
 
 # Staleness
 
@@ -205,4 +205,4 @@ A node the worktree verified at the content main holds, but which still has a li
 
 Every other stale node keeps its status, and the report counts why: not verified in the worktree, content differs, a link is absent in the worktree, a linked node differs, or it is `NOT_FOUND`, `RENAMED` or `BROKEN_LINK` here. A carried section that links to a doc section still stale in main stays flagged until that section settles.
 
-`--dry-run` writes nothing and lists the nodes it would carry, in full and in part; `--list` lists every stale node by verdict, on a dry run or a real one. Run it from the main checkout or pass `-p <checkout>`. Two indexes with different project ids or schema versions are refused. Over MCP the tool is `axiom_graph_carry_forward` (`dry_run`, `list_nodes`). Each carried verification keeps the verifier of the worktree's latest verification of that node, and its history entry names the branch and commit it came from (see [history](history.md)).
+`--dry-run` writes nothing and lists the nodes it would carry, in full and in part; `--list` lists every stale node by verdict, on a dry run or a real one. Run it from the main checkout or pass `-p <checkout>`. Two indexes with different project ids, schema versions or hashing schemes are refused. A different hashing scheme means the worktree index was last updated by an older axiom-graph, so run `axiom-graph check` in the worktree with the same axiom-graph version first, then carry forward. On a dry run, which does not refresh the main index, run `check` in the main checkout too. Over MCP the tool is `axiom_graph_carry_forward` (`dry_run`, `list_nodes`). Each carried verification keeps the verifier of the worktree's latest verification of that node, and its history entry names the branch and commit it came from (see [history](history.md)).

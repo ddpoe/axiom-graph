@@ -1,4 +1,4 @@
-<!-- generated from axiom_graph::docs/consumer/concepts/docjson @ d37736aba121; do not edit -->
+<!-- generated from axiom_graph::docs/consumer/concepts/docjson @ 3e3396d992dd; do not edit -->
 
 # DocJSON documents
 
@@ -24,7 +24,10 @@ A document is a `.docjson` file with a `title`, a `sections` array and optional 
     {
       "id": "overview",
       "heading": "Overview",
-      "content": "Responses are cached for five minutes. Call `invalidate()` to clear the cache early.",
+      "content": [
+        "Responses are cached for five minutes.",
+        "Call `invalidate()` to clear the cache early."
+      ],
       "links": [{"node_id": "myproject::myproject.cache::invalidate"}]
     }
   ]
@@ -43,13 +46,15 @@ Each section:
 |---|---|---|
 | `id` | yes | Lowercase-hyphen slug, unique among its siblings. Becomes part of the section's node id. |
 | `heading` | yes | Section heading. |
-| `content` | no | Markdown body. |
+| `content` | no | Markdown body, saved as an array of lines (one string per line, no trailing newline). A plain string is read too. |
 | `links` | no | `[{"node_id": "..."}]`: the code or doc nodes the section describes. |
 | `sections` | no | Nested sections, up to three levels in all. |
 | `tags` | no | Section tags. |
 | `level` | no | Heading level, 2 to 6. Defaults to 2 for top-level sections and one more for each level of nesting. |
 
 Sections saved by the doc tools also carry an `axiom_stamp` object, which records that a tool wrote them. Leave it as it is.
+
+The doc tools save every file in one canonical form: LF line endings, each section's `content` as an array of lines, and one trailing newline, so a git diff shows only the lines that changed. A file written some other way is still read. To bring existing files into canonical form, run `axiom-graph build . --normalize-docs` once. It rewrites only the files that are not canonical and changes no text, stamp or staleness, then builds. `--normalize-docs --check` lists those files without writing anything and exits 1 if there are any, and `--exclude-docs PATH` (repeatable) leaves a file or folder alone. A plain `build` never rewrites a doc. Converted files cannot be read by older axiom-graph versions, so upgrade everyone before pulling them; a teammate runs `build` or `check` with the new version first, so the index is re-stamped before the converted files arrive.
 
 Files ending in `.json` are read as DocJSON too. The `docs_extensions` setting in [configuration](../get-started/configuration.md) sets which extensions are read; its first entry, `.docjson` by default, is the one new documents get.
 

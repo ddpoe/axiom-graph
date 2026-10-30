@@ -19,6 +19,7 @@ import pytest
 
 from axiom_annotations import Step, workflow
 
+from axiom_graph.index.doc_content import read_doc_json
 from axiom_graph.docjson.api import (
     axiom_graph_add_link,
     axiom_graph_add_section,
@@ -296,7 +297,7 @@ def test_inbound_documents_edges_from_other_docs_survive_writes(project: Path) -
 
     assert "Updated" in axiom_graph_update_section(str(project), f"{DOC_ID}::s2", new_id="t2")
     assert f"proj::docs/other::x1::documents::{DOC_ID}::t2" in _snapshot(dbp, f"{DOC_ID}::t2")["edges"]
-    other_json = json.loads((project / "docs" / "other.docjson").read_text(encoding="utf-8"))
+    other_json = read_doc_json((project / "docs" / "other.docjson"))
     assert other_json["sections"][0]["links"] == [{"node_id": f"{DOC_ID}::t2"}]
 
 
@@ -335,7 +336,7 @@ def test_deleting_a_linked_section_surfaces_broken_link(project: Path) -> None:
 def _hand_edit_section(project: Path, sec_id: str, content: str) -> None:
     """Change one section's content directly in the doc file, bypassing the write tools."""
     doc_file = project / "docs" / "spec.docjson"
-    data = json.loads(doc_file.read_text(encoding="utf-8"))
+    data = read_doc_json(doc_file)
     for sec in data["sections"]:
         if sec["id"] == sec_id:
             sec["content"] = content
@@ -451,7 +452,7 @@ def test_concurrent_appends_to_one_section_all_land(project: Path) -> None:
         t.join()
     assert proc.wait(timeout=120) == 0
 
-    content = json.loads((project / "docs" / "spec.docjson").read_text(encoding="utf-8"))["sections"][0]["content"]
+    content = read_doc_json((project / "docs" / "spec.docjson"))["sections"][0]["content"]
     for tag in ("t0", "t1", "proc"):
         for i in range(n):
             assert f"{tag}-{i}" in content.splitlines(), (tag, i, content)
@@ -555,13 +556,13 @@ def test_add_section_batch_is_all_or_nothing(project: Path, monkeypatch) -> None
     for sid in added:
         assert db.get_node(dbp, sid) is not None, sid
         assert statuses[sid][:2] == ("VERIFIED", "VERIFIED"), (sid, statuses[sid])
-    top = [s["id"] for s in json.loads(doc_file.read_text(encoding="utf-8"))["sections"]]
+    top = [s["id"] for s in read_doc_json(doc_file)["sections"]]
     assert top == ["s1", "n3", "s2", "s3", "n1"]
 
 
 @workflow(
-    purpose="add_link with a list of {section_id, node_id} items links several sections of one doc in one save, "
-    "and refuses items spanning two docs without writing either file",
+    purpose="add_link with a list of {section_id, node_id} items links several sections of one doc in one save; "
+    "items spanning two docs link both, one save per doc; a call whose links all exist writes nothing",
 )
 def test_add_link_batch_across_sections_of_one_doc(project: Path, monkeypatch) -> None:
     dbp = _db_path(str(project))
@@ -576,7 +577,7 @@ def test_add_link_batch_across_sections_of_one_doc(project: Path, monkeypatch) -
             {"section_id": f"{DOC_ID}::s2", "node_id": mod_id},
         ],
     )
-    assert res.startswith("Added 2 link(s) across 2 section(s)"), res
+    assert res.startswith("Added 2 link(s) in 1 doc(s)"), res
     assert len(saves) == 1
     for sid in (f"{DOC_ID}::s1", f"{DOC_ID}::s2"):
         assert f"{sid}::documents::{mod_id}" in _snapshot(dbp, sid)["edges"], sid
@@ -585,15 +586,19 @@ def test_add_link_batch_across_sections_of_one_doc(project: Path, monkeypatch) -
         str(project), {"id": "other", "title": "Other", "sections": [{"id": "x1", "heading": "X1", "content": "X."}]}
     )
     files = [project / "docs" / "spec.docjson", project / "docs" / "other.docjson"]
+    saves.clear()
+    cross = [
+        {"section_id": f"{DOC_ID}::s3", "node_id": mod_id},
+        {"section_id": "proj::docs/other::x1", "node_id": mod_id},
+    ]
+    res = axiom_graph_add_link(str(project), links=cross)
+    assert res.startswith("Added 2 link(s) in 2 doc(s)"), res
+    assert len(saves) == 2
+    assert f"proj::docs/other::x1::documents::{mod_id}" in _snapshot(dbp, "proj::docs/other::x1")["edges"]
+
     before = [f.read_bytes() for f in files]
-    res = axiom_graph_add_link(
-        str(project),
-        links=[
-            {"section_id": f"{DOC_ID}::s3", "node_id": mod_id},
-            {"section_id": "proj::docs/other::x1", "node_id": mod_id},
-        ],
-    )
-    assert res.startswith("ERROR:") and "nothing was written" in res, res
+    res = axiom_graph_add_link(str(project), links=cross)
+    assert res == "All 2 link(s) already exist on 2 section(s) in 2 doc(s)", res
     assert [f.read_bytes() for f in files] == before
 
 
@@ -616,7 +621,7 @@ def test_content_file_and_doc_file_inputs(project: Path, monkeypatch, tmp_path_f
     body.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
     res = axiom_graph_update_section(str(project), sid, content_file=str(body))
     assert res.startswith("Updated"), res
-    assert json.loads(spec.read_text(encoding="utf-8"))["sections"][0]["content"] == text
+    assert read_doc_json(spec)["sections"][0]["content"] == text
 
     elsewhere = tmp_path_factory.mktemp("elsewhere")
     outside = elsewhere / "outside.md"
@@ -627,7 +632,7 @@ def test_content_file_and_doc_file_inputs(project: Path, monkeypatch, tmp_path_f
         assert res.startswith("ERROR:") and "outside" in res, res
     res = axiom_graph_update_section(str(project), sid, content="Inline.", content_file=str(body))
     assert res.startswith("ERROR:") and "not both" in res, res
-    assert json.loads(spec.read_text(encoding="utf-8"))["sections"][0]["content"] == text
+    assert read_doc_json(spec)["sections"][0]["content"] == text
 
     doc_src = scratch / "doc.json"
     doc_src.write_text(
@@ -638,7 +643,7 @@ def test_content_file_and_doc_file_inputs(project: Path, monkeypatch, tmp_path_f
     )
     res = axiom_graph_write_doc(str(project), doc_file=str(doc_src))
     assert res.startswith("Wrote"), res
-    written = json.loads((project / "docs" / "from-file.docjson").read_text(encoding="utf-8"))
+    written = read_doc_json((project / "docs" / "from-file.docjson"))
     assert written["sections"][0]["content"] == "Ä."
 
 
@@ -663,7 +668,7 @@ _FOOTER_CASES = [
 
 
 def _stored_contents(project: Path) -> dict[str, str]:
-    data = json.loads((project / "docs" / "spec.docjson").read_text(encoding="utf-8"))
+    data = read_doc_json((project / "docs" / "spec.docjson"))
     return {s["id"]: s.get("content", "") for s in data["sections"]}
 
 

@@ -279,7 +279,7 @@ def cmd_doc_ids_sweep(project_root: str, apply_: bool, report: str | None) -> No
         click.echo("DRY RUN — nothing was written. Re-run with --apply.")
 
     if report:
-        Path(report).write_text(result.report, encoding="utf-8")
+        Path(report).write_text(result.report.rstrip("\n") + "\n", encoding="utf-8", newline="\n")
         click.echo(f"Review report        : {report}")
     else:
         click.echo("")

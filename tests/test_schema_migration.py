@@ -286,11 +286,27 @@ def test_legacy_db_upgrade_e2e(tmp_path: Path) -> None:
 
 
 @workflow(
-    purpose="Upgrade preserves node_history / node_verification / node_renames byte-identically and keeps section IDs + documents edges stable"
+    purpose="Upgrade preserves node_verification / node_renames and every non-checkpoint node_history row "
+    "byte-identically, moves checkpoint rows into the checkpoints table, and keeps section IDs + documents edges stable"
 )
 def test_migration_preserves_history_verification_renames(tmp_path: Path) -> None:
     db_path = _make_legacy_project(tmp_path)
     with db._connect(db_path) as conn:
+        # A legacy checkpoint on two nodes: one checkpoint, two history rows.
+        for node_id, at in (
+            ("proj::mod::f", "2026-01-02T00:00:00Z"),
+            ("proj::docs/guide::intro", "2026-01-02T00:00:01Z"),
+        ):
+            _insert_row(
+                conn,
+                "node_history",
+                node_id=node_id,
+                change_type="CHECKPOINT",
+                scanned_at=at,
+                git_sha="a" * 40,
+                meta='{"message": "cut"}',
+                preserved=1,
+            )
         pre_history = _snapshot(conn, "node_history")
         pre_verification = _snapshot(conn, "node_verification")
         pre_renames = _snapshot(conn, "node_renames")
@@ -301,13 +317,17 @@ def test_migration_preserves_history_verification_renames(tmp_path: Path) -> Non
         post_history = _snapshot(conn, "node_history")
         post_verification = _snapshot(conn, "node_verification")
         post_renames = _snapshot(conn, "node_renames")
+        checkpoints = [tuple(r) for r in conn.execute("SELECT created_at, git_sha, message FROM checkpoints")]
         edges = {
             (r[0], r[1])
             for r in conn.execute("SELECT from_id, to_id FROM edges WHERE edge_type='documents'").fetchall()
         }
-    # The migration itself must neither mutate nor append rows in any of
-    # the three preserved tables.
-    assert post_history == pre_history
+    # The migration neither mutates nor appends rows in the preserved tables;
+    # the only history rows it removes are the checkpoint rows, which move.
+    change_type = 3  # node_history columns: id, node_id, scanned_at, change_type, ...
+    assert post_history == [r for r in pre_history if r[change_type] != "CHECKPOINT"]
+    assert len(post_history) == len(pre_history) - 2
+    assert checkpoints == [("2026-01-02T00:00:00Z", "a" * 40, "cut")]
     assert post_verification == pre_verification
     assert post_renames == pre_renames
     assert ("proj::docs/guide::intro", "proj::mod::f") in edges
@@ -682,10 +702,10 @@ def test_v5_backfills_pairs_only_for_current_verifications(tmp_path: Path) -> No
     assert statuses["proj::mod::g"][0] == "CONTENT_UPDATED"
     assert statuses["proj::test_mod::test_fg"][1] == "VERIFIED"
 
-    assert migrations.run_migrations(db_path) == [5]
+    assert migrations.run_migrations(db_path) == [5, 6]
 
     with db._connect(db_path) as conn:
-        assert migrations.get_user_version(conn) == 5
+        assert migrations.get_user_version(conn) == migrations.CURRENT_SCHEMA_VERSION
         assert _snapshot(conn, "node_history") == history
         assert _snapshot(conn, "node_verification") == verification
         assert _snapshot(conn, "node_renames") == renames
@@ -708,7 +728,7 @@ def test_v5_backfills_pairs_only_for_current_verifications(tmp_path: Path) -> No
     fresh = tmp_path / "fresh" / "graph.db"
     db.init_db(fresh)
     with db._connect(fresh) as conn:
-        assert migrations.get_user_version(conn) == 5
+        assert migrations.get_user_version(conn) == migrations.CURRENT_SCHEMA_VERSION
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "node_verification_targets" in tables
         assert {"live_code_hash", "live_desc_hash"} <= {r[1] for r in conn.execute("PRAGMA table_info(nodes)")}

@@ -18,7 +18,6 @@ costs one full tree walk per rename.
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable, Collection
 from pathlib import Path
@@ -26,7 +25,7 @@ from typing import NamedTuple
 
 from axiom_annotations import AutoStep, Step, task
 
-from axiom_graph.index import doc_ids
+from axiom_graph.index import doc_content, doc_ids
 
 logger = logging.getLogger(__name__)
 
@@ -260,8 +259,8 @@ class LinkScan(NamedTuple):
 
 
 def _load_doc(json_file: Path) -> dict | None:
-    """Parse *json_file*; ``None`` when it is not a JSON object.  Read and parse errors propagate."""
-    doc = json.loads(json_file.read_text(encoding="utf-8"))
+    """Parse *json_file* (content decoded to strings); ``None`` when it is not a JSON object.  Errors propagate."""
+    doc = doc_content.read_doc_json(json_file)
     return doc if isinstance(doc, dict) else None
 
 

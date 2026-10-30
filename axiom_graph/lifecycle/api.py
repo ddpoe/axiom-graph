@@ -53,6 +53,7 @@ import subprocess
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclasses_replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -203,6 +204,9 @@ class CheckSummary:
             location -> ``{"new": [...], "missing": [...]}``.
         refresh: What the refresh behind this summary did (``None`` when
             the statuses came from elsewhere, e.g. a build's pass).
+        notices: User-facing notices from a schema upgrade this check ran
+            (a skipped post-upgrade VACUUM names ``axiom-graph db compact
+            --apply``).
     """
 
     own_counts: dict[str, int]
@@ -214,6 +218,7 @@ class CheckSummary:
     link_present: set[str] = field(default_factory=set)
     structure: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     refresh: object | None = field(default=None, repr=False)
+    notices: list[str] = field(default_factory=list)
     _statuses: dict[str, tuple[str, str, list[str]]] | None = field(default=None, repr=False)
     _problems: dict[str, tuple[str, str, list[str]]] | None = field(default=None, repr=False)
     _ordered_ids: list[str] | None = field(default=None, repr=False)
@@ -750,6 +755,7 @@ def compute_check_summary(
     include_frozen: bool = False,
     *,
     full: bool = False,
+    upgrade: bool = False,
 ) -> CheckSummary | None:
     """Refresh the stored statuses and compute the data behind the one-line summary.
 
@@ -786,13 +792,30 @@ def compute_check_summary(
             is empty.
         full: Recompute every node from a re-hash of every file
             (``check --full``).  The stamp adoption runs either way.
+        upgrade: Run pending schema migrations first, as the ``check``
+            command (CLI and MCP) does; a notice the upgrade reports (a
+            skipped post-upgrade VACUUM) lands in ``notices``.  Other
+            callers leave the schema as they find it.
 
     Returns:
         :class:`CheckSummary` (or ``None`` when empty).
     """
     from axiom_graph.index.refresh import refresh_staleness  # noqa: PLC0415
 
-    口 = Step(step_num=1, name="Empty index", purpose="Return None when the index holds no node")
+    口 = Step(
+        step_num=1,
+        name="Upgrade the schema; empty index",
+        purpose="On upgrade (the check command), run pending schema migrations (a skipped post-upgrade VACUUM becomes a notice naming db compact "
+        "--apply), then return None when the index holds no node",
+    )
+    notices: list[str] = []
+    if upgrade:
+        try:
+            db.run_migrations(db_path, root, warnings=notices)
+        except db.SchemaVersionError:
+            # An index from a newer axiom-graph: the statuses still read, and
+            # the annotation-findings read reports the error as before.
+            pass
     with db._connect(db_path) as conn:
         if not db.count_nodes_conn(conn):
             return None
@@ -824,7 +847,9 @@ def compute_check_summary(
         purpose="Aggregate queries over the stored own and link statuses with the frozen-doc rule; per-node rows are "
         "left to the summary's lazy views",
     )
-    return _summary_from_store(db_path, root, config, include_frozen=include_frozen, refresh=refreshed)
+    summary = _summary_from_store(db_path, root, config, include_frozen=include_frozen, refresh=refreshed)
+    summary.notices.extend(notices)
+    return summary
 
 
 def _summary_from_store(
@@ -900,6 +925,8 @@ def _summary_from_store(
         link_present=link_present,
         structure=dict(getattr(refresh, "structure", {}) or {}),
         refresh=refresh,
+        # The hashing-scheme re-stamp's count line, when the refresh ran one.
+        notices=[restamp.line()] if (restamp := getattr(refresh, "restamp", None)) is not None else [],
         _loader=_load,
     )
 
@@ -1149,8 +1176,8 @@ def read_annotation_findings(
     from axiom_graph.index import annotation_findings  # noqa: PLC0415
     from axiom_graph.index.file_state import file_unchanged_since, files_to_parse  # noqa: PLC0415
 
-    db.run_migrations(db_path)
     root = Path(root).resolve()
+    db.run_migrations(db_path, root)
     config = AxiomGraphConfig.load(root)
     project_id = builder.resolve_project_id(root, db_path, config=config)
     skip_dirs = builder._BASE_SKIP_DIRS | frozenset(config.scan.exclude_dirs)
@@ -1262,7 +1289,7 @@ def load_check_report(
         :class:`CheckReport`, or ``None`` when the index holds no node.
     """
     口 = AutoStep(step_num=1, name="Refresh and count the stored statuses")
-    cs = compute_check_summary(db_path, root, full=full)
+    cs = compute_check_summary(db_path, root, full=full, upgrade=True)
     if cs is None:
         return None
 
@@ -2553,7 +2580,12 @@ def fetch_history(
     max_results: int = 10,
     offset: int = 0,
 ) -> HistoryResult:
-    """Fetch paginated history rows for a single node.
+    """Fetch paginated history entries for a single node, checkpoints merged in.
+
+    The entries are the node's newest real history rows (up to 100) with
+    the checkpoints of its lifetime merged in by time, newest first
+    (:func:`db.get_history_with_checkpoints`): checkpoints no longer use
+    up the row cap, and none older than the node's first row is shown.
 
     Args:
         db_path: Path to the axiom-graph DB.
@@ -2562,21 +2594,15 @@ def fetch_history(
         offset: Number of entries to skip.
 
     Returns:
-        :class:`HistoryResult` with the requested page and a total
-        row count for the node.
+        :class:`HistoryResult` with the requested page and ``total``, the
+        number of entries paging can reach.
     """
-    fetch_limit = max_results + offset
-    raw_rows = db.get_history(db_path, node_id, limit=fetch_limit)
+    raw_rows = db.get_history_with_checkpoints(db_path, node_id, limit=100)
     if not raw_rows:
         return HistoryResult(rows=[], total=0)
 
-    with db._connect(db_path) as conn:
-        total = conn.execute(
-            "SELECT COUNT(*) AS c FROM node_history WHERE node_id = ?",
-            (node_id,),
-        ).fetchone()["c"]
-
-    sliced = raw_rows[offset:]
+    total = len(raw_rows)
+    sliced = raw_rows[offset : offset + max_results]
     rows = [
         HistoryRow(
             node_id=r["node_id"],
@@ -2590,8 +2616,231 @@ def fetch_history(
     return HistoryResult(rows=rows, total=total)
 
 
+@db.connection_scope
+def record_checkpoint(
+    db_path: Path,
+    git_sha: str | None,
+    message: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> int:
+    """Record one checkpoint: a single ``checkpoints`` row, whatever the node count.
+
+    Runs pending schema migrations first, as ``build`` and ``check`` do, so
+    a checkpoint on an index from an older axiom-graph lands in the
+    ``checkpoints`` table.  One connection unless an upgrade runs.
+
+    Args:
+        db_path: Path to the axiom-graph DB.
+        git_sha: The commit the checkpoint marks (the full HEAD SHA), or
+            ``None`` outside a git repository.
+        message: Optional checkpoint message.
+        project_root: The project root, used by an upgrade to expand legacy
+            12-char checkpoint SHAs.
+
+    Returns:
+        The new checkpoint's id.
+    """
+    db.run_migrations(db_path, project_root)
+    return db.insert_checkpoint(db_path, git_sha, message=message)
+
+
+@dataclass(frozen=True)
+class DbStats:
+    """What the index file holds: the result of :func:`db_stats`.
+
+    Attributes:
+        db_path: The index file.
+        file_bytes: Its size on disk.
+        page_size: SQLite page size in bytes.
+        page_count: Total pages (``PRAGMA page_count``).
+        free_pages: Pages on the free list (``PRAGMA freelist_count``),
+            which ``db compact --apply`` gives back.
+        tables: Per-table (and, with ``dbstat``, per-index) sizes.
+        dbstat: ``True`` when ``tables`` came from ``dbstat``; ``False``
+            when they are row counts and summed column bytes (estimates).
+        history_by_type: Preserved ``node_history`` rows per change type.
+        checkpoints: Stored checkpoints.
+        fts_segment_rows: Rows in the full-text segment table now.
+        fts_baseline: Its row count after the last optimize, or ``None``.
+        backups: ``.pre-*.bak`` files beside the index with their sizes.
+    """
+
+    db_path: Path
+    file_bytes: int
+    page_size: int
+    page_count: int
+    free_pages: int
+    tables: list
+    dbstat: bool
+    history_by_type: dict[str, int]
+    checkpoints: int
+    fts_segment_rows: int
+    fts_baseline: int | None
+    backups: list[tuple[Path, int]]
+
+
+@task(
+    purpose="Report what the index file holds: size, pages, table sizes, history by type, checkpoints, full-text "
+    "segments and the .pre-*.bak backups beside it",
+    inputs="db_path of an existing index",
+    outputs="DbStats",
+)
+def db_stats(db_path: Path) -> DbStats:
+    """Report what the index file holds, writing nothing.
+
+    Args:
+        db_path: Path to an existing axiom-graph DB.
+
+    Returns:
+        A :class:`DbStats`.
+
+    Raises:
+        FileNotFoundError: When *db_path* does not exist.
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(db_path)
+    with db._connect(db_path) as conn:
+        page_size, page_count, free_pages = db.page_counts_conn(conn)
+        tables, dbstat = db.table_sizes_conn(conn)
+        history = db.history_counts_by_type_conn(conn)
+        checkpoints = db.checkpoint_count_conn(conn)
+        fts_rows = db.fts_segment_rows_conn(conn)
+        baseline = db.fts_baseline_conn(conn)
+    return DbStats(
+        db_path=db_path,
+        file_bytes=db_path.stat().st_size,
+        page_size=page_size,
+        page_count=page_count,
+        free_pages=free_pages,
+        tables=tables,
+        dbstat=dbstat,
+        history_by_type=history,
+        checkpoints=checkpoints,
+        fts_segment_rows=fts_rows,
+        fts_baseline=baseline,
+        backups=db.backup_files(db_path),
+    )
+
+
+@dataclass(frozen=True)
+class CompactResult:
+    """What :func:`compact_db` did, or would do.
+
+    Attributes:
+        applied: ``True`` when the optimize ran (``apply`` and not refused).
+        refused_reason: Why ``apply`` changed nothing (another connection
+            holds a write transaction), or ``None``.
+        vacuum_skipped_reason: Why the ``VACUUM`` after the optimize did not
+            run (disk short, the index busy), or ``None``.
+        file_bytes_before: File size before.
+        file_bytes_after: File size after (``file_bytes_before`` when
+            nothing ran).
+        estimated_bytes_after: Pages in use x page size: the size a
+            ``VACUUM`` leaves.
+        free_pages_before: Free pages before.
+        free_pages_after: Free pages after.
+        fts_rows_before: Full-text segment rows before.
+        fts_rows_after: Full-text segment rows after.
+    """
+
+    applied: bool
+    refused_reason: str | None
+    vacuum_skipped_reason: str | None
+    file_bytes_before: int
+    file_bytes_after: int
+    estimated_bytes_after: int
+    free_pages_before: int
+    free_pages_after: int
+    fts_rows_before: int
+    fts_rows_after: int
+
+
+@workflow(
+    purpose="Reclaim index space on demand: a dry run reports; --apply refuses while another connection writes, "
+    "else merges the full-text index (recording its baseline) and VACUUMs behind the disk check",
+    inputs="db_path of an existing index, apply flag",
+    outputs="CompactResult",
+)
+def compact_db(db_path: Path, *, apply: bool = False) -> CompactResult:
+    """Merge the full-text index and VACUUM the index file, or say what that would do.
+
+    Never deletes the ``.pre-*.bak`` backups beside the index.
+
+    Args:
+        db_path: Path to an existing axiom-graph DB.
+        apply: ``False`` (the default) reads only and reports; ``True``
+            does the work.
+
+    Returns:
+        A :class:`CompactResult`.
+
+    Raises:
+        FileNotFoundError: When *db_path* does not exist.
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(db_path)
+    口 = Step(step_num=1, name="Measure", purpose="File size, free pages, live bytes and full-text segment rows")
+    size_before = db_path.stat().st_size
+    refused = "another connection holds a write transaction on the index; try again later"
+    # One connection for the measure, the optimize and the VACUUM.
+    with db._connect(db_path) as conn:
+        _, _, free_before = db.page_counts_conn(conn)
+        live = db.live_bytes_conn(conn)
+        fts_before = db.fts_segment_rows_conn(conn)
+        unchanged = CompactResult(
+            applied=False,
+            refused_reason=None,
+            vacuum_skipped_reason=None,
+            file_bytes_before=size_before,
+            file_bytes_after=size_before,
+            estimated_bytes_after=live,
+            free_pages_before=free_before,
+            free_pages_after=free_before,
+            fts_rows_before=fts_before,
+            fts_rows_after=fts_before,
+        )
+        if not apply:
+            return unchanged
+
+        口 = Step(
+            step_num=2,
+            name="Refuse while another connection writes",
+            purpose="Probe for a held write transaction without waiting",
+        )
+        # The probe opens a connection of its own with a zero busy timeout: it
+        # must see another connection's lock at once, and trying BEGIN
+        # IMMEDIATE on this connection would leave it holding the lock.
+        if db.write_lock_held(db_path):
+            return dataclasses_replace(unchanged, refused_reason=refused)
+
+        口 = Step(
+            step_num=3,
+            name="Merge the full-text index",
+            purpose="FTS5 optimize, recording the new baseline, committed at once; a writer that took the lock after "
+            "the probe gives the same refusal",
+        )
+        fts_after = db.optimize_fts_unless_busy_conn(conn)
+        if fts_after is None:
+            return dataclasses_replace(unchanged, refused_reason=refused)
+
+        口 = Step(step_num=4, name="VACUUM", purpose="Rewrite the file without free pages, behind the disk check")
+        outcome = db.vacuum_conn(conn, db_path)
+        _, _, free_after = db.page_counts_conn(conn)
+    return dataclasses_replace(
+        unchanged,
+        applied=True,
+        vacuum_skipped_reason=outcome.skipped_reason,
+        file_bytes_after=db_path.stat().st_size,
+        free_pages_after=free_after,
+        fts_rows_after=fts_after,
+    )
+
+
 def list_reference_points(db_path: Path) -> list[ReferencePoint]:
-    """List available reference points (CHECKPOINT + build SHAs).
+    """List available reference points (checkpoints + build SHAs).
 
     Args:
         db_path: Path to the axiom-graph DB.
@@ -3411,6 +3660,45 @@ def _resolve_worktree_db(worktree: Path) -> tuple[Path, Path]:
     return path, path.parent.parent
 
 
+def _refuse_other_hashing_scheme(db_path: Path, wt_conn, wt_root: Path, *, dry_run: bool) -> None:
+    """Refuse a carry between indexes whose stored hashes come from different hashing schemes.
+
+    This index is refreshed before the carry (re-stamped to the running
+    package's scheme when older), so the worktree index must already be
+    stamped under that scheme.  A dry run does not refresh, so this index
+    must be too.
+
+    Args:
+        db_path: This index.
+        wt_conn: Read-only connection to the worktree index.
+        wt_root: The worktree directory.
+        dry_run: The carry is a dry run.
+
+    Raises:
+        CarryForwardRefusedError: A stored hashing scheme differs from the running one.
+    """
+    from axiom_graph.index.rebaseline import stored_hashing_scheme_conn  # noqa: PLC0415
+    from axiom_graph.scanners.node_hashing import HASHING_SCHEME  # noqa: PLC0415
+
+    def _named(scheme: str | None) -> str:
+        return f"hashing scheme {scheme}" if scheme else "no hashing scheme stamp"
+
+    wt_scheme = stored_hashing_scheme_conn(wt_conn)
+    if wt_scheme != HASHING_SCHEME:
+        raise CarryForwardRefusedError(
+            f"hashing schemes differ: the worktree index has {_named(wt_scheme)}, this axiom-graph hashes with "
+            f"scheme {HASHING_SCHEME}; run `axiom-graph check` in {wt_root} with this axiom-graph, then carry forward"
+        )
+    if dry_run:
+        with db._connect(db_path) as conn:
+            here = stored_hashing_scheme_conn(conn)
+        if here != HASHING_SCHEME:
+            raise CarryForwardRefusedError(
+                f"hashing schemes differ: this index has {_named(here)}, the worktree index has hashing scheme "
+                f"{wt_scheme}; run `axiom-graph check` here first (a dry run does not refresh this index)"
+            )
+
+
 @workflow(
     purpose="Carry a merged worktree's verifications into this index: refuse indexes that cannot be compared, refresh "
     "this index (not on a dry run, which writes nothing), judge every stale node against the worktree index "
@@ -3492,7 +3780,8 @@ def carry_forward_verifications(
         step_num=1,
         name="Refuse indexes that cannot be compared",
         purpose="The worktree index must exist, be another file, and match this index's schema version (v5 or later) "
-        "and project id; checked before anything is written",
+        "and project id, and be stamped under the running hashing scheme (this index too on a dry run); checked "
+        "before anything is written",
     )
     wt_db, wt_root = _resolve_worktree_db(worktree)
     if not wt_db.is_file():
@@ -3518,6 +3807,7 @@ def carry_forward_verifications(
             raise CarryForwardRefusedError(
                 f"project ids differ: this index is {project!r}, the worktree index is {wt_project!r}"
             )
+        _refuse_other_hashing_scheme(db_path, wt_conn, wt_root, dry_run=dry_run)
 
         if not dry_run:
             # A dry run writes nothing, so it skips this refresh (which saves
@@ -4276,14 +4566,15 @@ def get_node_diff(
     baseline_reason = "given"
     went_stale: dict | None = None
 
+    # Real rows first, then the checkpoints of the node's lifetime merged in (d-3).
     if baseline_sha is not None:
-        rows = db.get_history(db_path, node_id, limit=100)
+        rows = db.get_history_with_checkpoints(db_path, node_id, limit=100)
         for row in rows:
             if row.get("git_sha") == baseline_sha:
                 baseline_date = row["scanned_at"]
                 break
     else:
-        rows = db.get_history(db_path, node_id, limit=100)
+        rows = db.get_history_with_checkpoints(db_path, node_id, limit=100)
         baseline_row, baseline_reason, failure = _default_baseline_row(rows)
         if baseline_row is None:
             return {"error": "no_baseline", "reason": failure}
@@ -5463,7 +5754,10 @@ def sweep_doc_id_prose(
             index = rewrite.line - 1
             if 0 <= index < len(lines):
                 lines[index] = lines[index].replace(rewrite.old_text, rewrite.new_text)
-        target.write_text("".join(lines), encoding="utf-8")
+        # read_text gave universal newlines; newline="\n" writes them back as
+        # LF on every platform, line for line (no trailing newline is added or
+        # dropped: only the rewritten references change).
+        target.write_text("".join(lines), encoding="utf-8", newline="\n")
         applied.extend(rewrites)
         files_written.append(path)
 

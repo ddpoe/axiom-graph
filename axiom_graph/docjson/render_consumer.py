@@ -36,6 +36,7 @@ from pathlib import Path
 import yaml
 
 from axiom_graph.index import doc_ids
+from axiom_graph.index.doc_io import lf_text, write_text_lf
 
 logger = logging.getLogger(__name__)
 
@@ -576,6 +577,8 @@ def build_site(
         """Write a provenance-stamped page (optionally appending toctree/links)."""
         if extra_lines:
             body = body.rstrip() + "\n\n" + "\n".join(extra_lines) + "\n"
+        # Hash the body as it lands on disk (LF, one trailing newline).
+        body = lf_text(body)
         content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
         stamped = f"{_provenance_stamp(doc_id, content_hash)}\n\n{body}"
         out_path = output_dir / output_path
@@ -585,7 +588,7 @@ def build_site(
             result.warnings.append(f"Refusing to overwrite un-stamped file (set overwrite): {output_path}")
             return False
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(stamped, encoding="utf-8")
+        write_text_lf(out_path, stamped)
         manifest[output_path] = {"doc_id": doc_id, "hash": content_hash}
         result.pages_rendered += 1
         return True
@@ -770,13 +773,10 @@ def build_site(
             index_body = "\n".join(index_lines).rstrip() + "\n"
         else:
             index_body = generate_toctree_index(body_entries, site_name)
-        (output_dir / "index.md").write_text(index_body, encoding="utf-8")
+        write_text_lf(output_dir / "index.md", index_body)
 
     # Write the provenance manifest for drift detection in the sync pipeline
-    (output_dir / ".render-manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    write_text_lf(output_dir / ".render-manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
 
     # Optionally run sphinx-build over the parent userdocs directory
     if run_sphinx_build and fmt == "sphinx":
@@ -880,7 +880,8 @@ def render_doc_to_file(
 
     sections = _db.get_doc_sections(db_path, doc_id)
     body = _strip_docid_links(render_doc_consumer(doc_node.title, sections))
-    body = body.rstrip() + "\n"
+    # Hash the body as it lands on disk (LF, one trailing newline).
+    body = lf_text(body.rstrip())
     content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
 
     if stamp:
@@ -893,7 +894,7 @@ def render_doc_to_file(
         return result
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(text, encoding="utf-8")
+    write_text_lf(out_path, text)
     result.pages_rendered = 1
     # Stash provenance for the central manifest (consumed by render_targets).
     result.manifest_entry = {"doc_id": doc_id, "hash": content_hash}
@@ -1050,6 +1051,6 @@ def render_targets(
                 existing = {}
         existing.update(central)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(existing, indent=2, sort_keys=True), encoding="utf-8")
+        write_text_lf(manifest_path, json.dumps(existing, indent=2, sort_keys=True))
 
     return results

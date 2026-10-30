@@ -50,9 +50,10 @@ logger = logging.getLogger(__name__)
 
 from axiom_annotations import task, Step, AutoStep
 
-from axiom_graph.index import doc_ids
+from axiom_graph.index import doc_content, doc_ids
 from axiom_graph.index.file_state import file_unchanged_since
-from axiom_graph.models import AxiomEdge, AxiomNode, hash16, make_edge
+from axiom_graph.models import AxiomEdge, AxiomNode, make_edge
+from axiom_graph.scanners.node_hashing import DocJsonHashing, docjson_hashing
 
 
 def resolve_doc_root(
@@ -213,8 +214,15 @@ def scan_single_json_doc(
     docs_dir: Path | None = None,
     docs_root_entry: str | None = None,
     warnings: list[str] | None = None,
+    hashing_scheme: str | None = None,
 ) -> tuple[list[AxiomNode], list[AxiomEdge], list[dict], list[dict]]:
     """Scan a single JSON doc file.  Returns (nodes, edges, doc_recs, sec_recs).
+
+    Hashes follow the current hashing scheme (scheme 4): a section's
+    ``code_hash`` and ``desc_hash`` are taken over its narrowly normalised
+    content, and the doc node's hashes and ``docs.desc_hash`` over the
+    doc's canonical form, so the file's layout (content storage form, line
+    ends, indentation, trailing newline) never changes them.
 
     Two sections that spell one dot-path (a flat ``a.b`` beside a ``b``
     nested under ``a``, or two siblings sharing an id) never fail the scan
@@ -246,6 +254,10 @@ def scan_single_json_doc(
             dropped-links-entry warnings; when ``None`` they are logged at
             DEBUG only, since the staleness and write-path rescans call this
             repeatedly.
+        hashing_scheme: The scheme whose DocJSON hash formulas to apply
+            (a key of :data:`axiom_graph.scanners.node_hashing.DOCJSON_HASHING`);
+            ``None`` for the current scheme.  An older scheme is for
+            re-baselining an index stamped under it.
 
     Raises:
         ValueError: If the JSON is missing required keys (``title``,
@@ -259,14 +271,16 @@ def scan_single_json_doc(
     口 = Step(
         step_num=1,
         name="Parse JSON and create document composite node",
-        purpose="Read file, validate keys, derive doc ID, create composite AxiomNode and doc record",
+        purpose="Read file, decode content, validate keys, derive doc ID, hash the doc's canonical form (scheme 4: layout never changes it), create composite AxiomNode and doc record",
     )
+    hashing = docjson_hashing(hashing_scheme)
     # Sample the mtime BEFORE reading the bytes.  Stamping a value newer than
     # the bytes we indexed would let the next build skip the file permanently;
     # stamping an older value only costs a redundant re-scan.
     file_mtime = json_file.stat().st_mtime
     raw_text = json_file.read_text(encoding="utf-8", errors="replace")
-    data = json.loads(raw_text)
+    # Section content is decoded from its on-disk layout to the logical string.
+    data = doc_content.loads_doc_json(raw_text)
 
     # Validate required top-level keys ("id" is optional — derived from path)
     for key in ("title", "sections"):
@@ -284,7 +298,7 @@ def scan_single_json_doc(
     raw_sections: list[dict] = data["sections"]
 
     rel_path = json_file.relative_to(project_root).as_posix()
-    file_hash = hash16(raw_text)
+    file_hash = hashing.envelope(raw_text, data)
     now = datetime.now(timezone.utc).isoformat()
 
     # ------------------------------------------------------------------
@@ -326,7 +340,7 @@ def scan_single_json_doc(
     口 = Step(
         step_num=2,
         name="Walk sections and create per-section atomic nodes",
-        purpose="Recursively walk sections, create atomic AxiomNode per section with documents edges from links; a section whose dot-path an earlier one took is skipped with its subsections",
+        purpose="Recursively walk sections, create atomic AxiomNode per section (hashed over its normalised content) with documents edges from links; a section whose dot-path an earlier one took is skipped with its subsections",
     )
     skipped: dict[str, int] = {}
     dropped_links: list[str] = []
@@ -346,6 +360,7 @@ def scan_single_json_doc(
         seen=set(),
         skipped=skipped,
         dropped_links=dropped_links,
+        hashing=hashing,
     )
 
     口 = Step(
@@ -396,6 +411,7 @@ def _walk_sections(
     seen: set[str],
     skipped: dict[str, int],
     dropped_links: list[str],
+    hashing: DocJsonHashing | None = None,
 ) -> None:
     """Recursively walk sections, building nodes/edges/sec_recs.
 
@@ -422,7 +438,11 @@ def _walk_sections(
             their dot-path was already taken.
         dropped_links: Accumulator for one message per dropped ``links``
             entry, naming the file, the section dot-path and the entry.
+        hashing: The DocJSON hash formulas to apply; the current scheme's
+            when ``None``.
     """
+    if hashing is None:
+        hashing = docjson_hashing()
     for pos, section in enumerate(sections):
         _validate_section(section, json_file, pos)
 
@@ -441,7 +461,7 @@ def _walk_sections(
         # Lenient: a malformed entry costs only itself, never the section or the doc.
         links = normalize_links(section.get("links"), f"{rel_path} section '{dot_path}'", dropped=dropped_links)
         section_id = f"{doc_id}::{dot_path}"
-        content_hash = hash16(content) if content else hash16("")
+        content_hash = hashing.section(content)
 
         # Section atomic nodes set both code_hash and desc_hash to content_hash.
         # code_hash is the staleness BASELINE (preserved across discovery
@@ -522,6 +542,7 @@ def _walk_sections(
                     seen=seen,
                     skipped=skipped,
                     dropped_links=dropped_links,
+                    hashing=hashing,
                 )
 
 
@@ -626,7 +647,18 @@ def normalize_links(links: object, where: str, dropped: list[str] | None = None)
 
 
 def _validate_section(section: dict, json_file: Path, pos: int) -> None:
-    """Raise ValueError if a section dict is missing required keys."""
+    """Raise ValueError if a section dict is missing required keys or has malformed content.
+
+    Content arrives decoded (:func:`axiom_graph.index.doc_content.loads_doc_json`),
+    so anything but a string or ``None`` here is a content value no reader
+    can decode.
+    """
     for key in ("id", "heading"):
         if key not in section:
             raise ValueError(f"JSON doc {json_file} section[{pos}] missing required key '{key}'")
+    content = section.get("content")
+    if content is not None and not isinstance(content, str):
+        raise ValueError(
+            f"JSON doc {json_file} section[{pos}] content must be a string or an array of lines "
+            "(strings, or lists of sentence strings)"
+        )

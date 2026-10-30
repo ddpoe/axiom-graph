@@ -63,7 +63,7 @@ from typing import TYPE_CHECKING
 
 from axiom_annotations import Step, task
 
-from axiom_graph.index import db
+from axiom_graph.index import db, doc_content
 from axiom_graph.index.status import CONTENT_UPDATED, DESC_UPDATED
 from axiom_graph.models import hash16
 
@@ -122,9 +122,13 @@ def section_stamp_hash(section: dict) -> str:
     Returns:
         Lower-case sha256 hex digest.
     """
+    content = section.get("content")
+    if isinstance(content, list) and doc_content.is_content_value(content):
+        # The formula is over the logical string, whatever layout the dict holds.
+        content = doc_content.decode_content(content)
     payload = {
         "heading": section.get("heading") or "",
-        "content": section.get("content") or "",
+        "content": content or "",
         "links": section.get("links") or [],
     }
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -258,9 +262,12 @@ def flatten_section_dicts(sections: list, prefix: str | None = None) -> dict[str
 
 
 def load_section_dicts(json_file: Path) -> dict[str, dict]:
-    """Read a DocJSON file and return its sections keyed by dot-path (``{}`` if unreadable)."""
+    """Read a DocJSON file and return its sections keyed by dot-path (``{}`` if unreadable).
+
+    Each section's ``content`` is decoded to its logical string.
+    """
     try:
-        data = json.loads(json_file.read_text(encoding="utf-8", errors="replace"))
+        data = doc_content.read_doc_json(json_file, errors="replace")
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):

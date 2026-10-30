@@ -88,14 +88,20 @@ def axiom_graph_build(project_root: str, verbose: bool = False) -> str:
         f"  broken links    : {summary.broken_links_flagged}\n"
         f"  warnings        : {num_warnings}"
     )
-    # The unresolved-import line names its own fix, so it shows without verbose.
-    shown = summary.warnings if verbose else [w for w in summary.warnings if "source_roots" in w]
+    # The unresolved-import and skipped-compaction lines name their own fix,
+    # so they show without verbose.
+    shown = (
+        summary.warnings
+        if verbose
+        else [w for w in summary.warnings if "source_roots" in w or "db compact --apply" in w]
+    )
     if shown:
         lines.append("")
         for w in shown:
             lines.append(f"  ! {w}")
     if summary.check is not None:
         lines.append(f"  staleness       : {summary.check.summary_line()}")
+        lines.extend(f"  ! {notice}" for notice in summary.check.notices)
     return "\n".join(lines)
 
 
@@ -236,7 +242,7 @@ def axiom_graph_check(project_root: str, include_frozen: bool = False, full: boo
     """
     root = Path(project_root).resolve()
     db_path = _require_db(project_root)
-    cs = _api.compute_check_summary(db_path, root, include_frozen=include_frozen, full=full)
+    cs = _api.compute_check_summary(db_path, root, include_frozen=include_frozen, full=full, upgrade=True)
 
     if cs is None:
         return "(no nodes in index)"
@@ -250,6 +256,8 @@ def axiom_graph_check(project_root: str, include_frozen: bool = False, full: boo
     lines = _api.structure_lines(cs.structure)
     if lines:
         summary += "\n" + "\n".join(lines)
+    for notice in cs.notices:
+        summary += f"\n! {notice}"
     return summary
 
 

@@ -136,7 +136,9 @@ def _find_node(db_path: Path, title: str):
 
 
 def _checkpoint(db_path: Path, project: Path) -> str:
-    """Insert CHECKPOINT markers on all nodes, return the git SHA."""
+    """Record a checkpoint at HEAD the way ``history checkpoint`` does; return the full git SHA."""
+    from axiom_graph.lifecycle.api import record_checkpoint
+
     result = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=project,
@@ -144,16 +146,8 @@ def _checkpoint(db_path: Path, project: Path) -> str:
         text=True,
         check=True,
     )
-    git_sha = result.stdout.strip()[:12]
-    nodes = db.all_nodes(db_path)
-    for node in nodes:
-        db.insert_history_row(
-            db_path,
-            node_id=node.id,
-            change_type="CHECKPOINT",
-            git_sha=git_sha,
-            preserved=True,
-        )
+    git_sha = result.stdout.strip()
+    record_checkpoint(db_path, git_sha)
     return git_sha
 
 

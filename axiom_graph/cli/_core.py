@@ -112,6 +112,8 @@ def _echo_build_summary(summary) -> None:
     click.echo("Done.")
     if check is not None:
         click.echo(f"  staleness     : {check.summary_line()}")
+        for notice in getattr(check, "notices", None) or []:
+            click.echo(f"  ! {notice}")
 
 
 __all__ = ["_db_path", "_require_db", "_echo_annotation_findings", "_echo_build_summary"]

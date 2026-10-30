@@ -1,4 +1,4 @@
-<!-- generated from axiom_graph::docs/consumer/concepts/history @ 0dc80010a27f; do not edit -->
+<!-- generated from axiom_graph::docs/consumer/concepts/history @ 152d0c0c4854; do not edit -->
 
 # Change history, diffs, and reports
 
@@ -6,7 +6,7 @@
 
 axiom-graph keeps a change history for every node in the index: functions, modules, tests, docs, doc sections and the rest (see [the mesh](the-mesh.md)). Each entry has a date, an event type, the git commit at the time when one is known, and details such as a verification reason or the target of a link.
 
-Entries are added as you work. `build` records new nodes and deleted files. Status changes are recorded whenever statuses are refreshed: by `build`, `check`, and the MCP tools that refresh what they show or write. Adding or removing a link, verifying a node or dropping a checkpoint each add an entry. Entries are never edited. Re-running `axiom-graph init` deletes the index, history included.
+Entries are added as you work. `build` records new nodes and deleted files. Status changes are recorded whenever statuses are refreshed: by `build`, `check`, and the MCP tools that refresh what they show or write. Adding or removing a link or verifying a node each add an entry. A checkpoint is recorded once for the whole index, and it shows up among the entries of every node that existed at the time. Entries are never edited. Re-running `axiom-graph init` deletes the index, history included.
 
 ## Event types
 
@@ -35,7 +35,7 @@ Each entry has one of these event types. The status names are explained in [stal
 
 ## See a node's history
 
-Agents call `axiom_graph_history` with a `node_id`, or `node_ids` for several nodes. Entries come newest first, 10 at a time; `max_results` raises that to at most 100 and `offset` pages back.
+Agents call `axiom_graph_history` with a `node_id`, or `node_ids` for several nodes. Entries come newest first, 10 at a time; `max_results` raises that to at most 100 and `offset` pages back. Checkpoints are listed among the node's own entries, but only those made after the node first appeared, and they never use up the entry count: the entries shown are the node's newest real events with the checkpoints placed between them by time.
 
 ```
 history for myproject::src.payments::charge
@@ -90,13 +90,15 @@ The node is found by name in both versions, so code that moved around it does no
 
 ## Reports and reference points
 
-A **reference point** is where a report starts. Any commit recorded in the history can be one. A **checkpoint** is a reference point you mark on purpose, for example at a release; the PEV plugin drops one after each cycle's audit.
+A **reference point** is where a report starts. Any commit recorded in the history can be one. A **checkpoint** is a reference point you mark on purpose, for example at a release; the PEV plugin drops one after each cycle's audit. A checkpoint is one record for the whole index (the time, the commit and your message), not one entry per node.
 
 ```bash
 axiom-graph history checkpoint --message "v2.1 release" .
 ```
 
-`axiom_graph_list_reference_points` (CLI: `axiom-graph report . --list-refs`) lists checkpoints, then the other recorded commits, newest first in each group:
+`history checkpoint` and `check` upgrade an index built by an older axiom-graph before they run, as `build` does.
+
+`axiom_graph_list_reference_points` (CLI: `axiom-graph report . --list-refs`) lists checkpoints, then the other recorded commits, newest first in each group. The row count is the number of history rows recorded at that commit, so a checkpoint at a commit no build recorded shows 0:
 
 ```
   ba9edf7fd551  checkpoint   2026-09-23  (7748 rows)  "v2.1 release"

@@ -58,6 +58,12 @@ def _seed_history(
     )
 
 
+def _seed_checkpoint(db_path: Path, git_sha: str | None = None, message: str | None = None) -> None:
+    """Record a checkpoint (one checkpoints row) with a tiny sleep to keep timestamps ordered."""
+    time.sleep(0.015)
+    db.insert_checkpoint(db_path, git_sha, message=message)
+
+
 # ---------------------------------------------------------------------------
 # Tier 1 — resolve_since_cutoff unit tests
 # ---------------------------------------------------------------------------
@@ -67,7 +73,7 @@ def test_resolve_cutoff_by_sha(db_path: Path):
     """SHA param matches a checkpoint and returns its timestamp and git_sha."""
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="deadbeef1234", preserved=True)
+    _seed_checkpoint(db_path, git_sha="deadbeef1234")
 
     _res = db.resolve_since_cutoff(db_path, since_sha="deadbeef")
     cutoff_ts, sha = _res.cutoff, _res.sha
@@ -90,9 +96,9 @@ def test_resolve_cutoff_fallback_to_latest_checkpoint(db_path: Path):
     """With no args, falls back to the most recent checkpoint."""
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="older_sha", preserved=True)
+    _seed_checkpoint(db_path, git_sha="older_sha")
     _seed_history(db_path, n.id, "CONTENT_ONLY")
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="newer_sha", preserved=True)
+    _seed_checkpoint(db_path, git_sha="newer_sha")
 
     _res = db.resolve_since_cutoff(db_path)
     cutoff_ts, sha = _res.cutoff, _res.sha
@@ -116,7 +122,7 @@ def test_resolve_cutoff_sha_takes_priority(db_path: Path):
     """SHA param is tried first even when a timestamp is also provided."""
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="sha_abc", preserved=True)
+    _seed_checkpoint(db_path, git_sha="sha_abc")
 
     _res = db.resolve_since_cutoff(db_path, since_sha="sha_abc", since_timestamp="2020-01-01T00:00:00")
     cutoff_ts, sha = _res.cutoff, _res.sha
@@ -196,7 +202,7 @@ def test_since_returns_distinct_node_ids(db_path: Path):
     n2 = _node("proj::mod::fn2", code_hash="h2")
     db.upsert_node(db_path, n1, discovery_only=False)
     db.upsert_node(db_path, n2, discovery_only=False)
-    _seed_history(db_path, n1.id, "CHECKPOINT", git_sha="cp_sha", preserved=True)
+    _seed_checkpoint(db_path, git_sha="cp_sha")
     _seed_history(db_path, n1.id, "CONTENT_ONLY")
     _seed_history(db_path, n1.id, "CONTENT_ONLY")  # duplicate node
     _seed_history(db_path, n2.id, "DESC_ONLY")
@@ -229,7 +235,7 @@ def test_since_endpoint_with_checkpoint(db_path: Path, mini_project: Path):
 
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="cp_sha_123", preserved=True)
+    _seed_checkpoint(db_path, git_sha="cp_sha_123")
     _seed_history(db_path, n.id, "CONTENT_ONLY", git_sha="later_sha")
 
     result = get_history_since_endpoint()
@@ -277,7 +283,7 @@ def test_since_diff_workflow_existing_file(db_path: Path, mini_project: Path):
 
     n = _node("proj::src.mod::fn", location="src/mod.py", level_3_location="src/mod.py#L1-L2")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="cp_sha_1", preserved=True)
+    _seed_checkpoint(db_path, git_sha="cp_sha_1")
     _seed_history(db_path, n.id, "CONTENT_ONLY", git_sha="later_sha")
 
     # Step 1: since endpoint resolves baseline (membership is a real git diff;
@@ -352,7 +358,7 @@ def test_recent_shas_enhanced_fields(db_path: Path, mini_project: Path):
     # Seed a checkpoint so the cross-reference query finds it
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="cp_sha_001", preserved=True)
+    _seed_checkpoint(db_path, git_sha="cp_sha_001")
 
     # Mock git log output (format: %H%x00%aI%x00%s%x00%b%x1e)
     mock_result = MagicMock()
@@ -391,7 +397,7 @@ def test_get_history_since_with_until_timestamp(db_path: Path):
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
 
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="cp_sha", preserved=True)
+    _seed_checkpoint(db_path, git_sha="cp_sha")
     # Record the checkpoint timestamp for the since cutoff
     _res = db.resolve_since_cutoff(db_path, since_sha="cp_sha")
     cutoff_ts, _ = _res.cutoff, _res.sha
@@ -432,7 +438,7 @@ def test_since_endpoint_with_until(db_path: Path, mini_project: Path):
     db.upsert_node(db_path, n1, discovery_only=False)
     db.upsert_node(db_path, n2, discovery_only=False)
 
-    _seed_history(db_path, n1.id, "CHECKPOINT", git_sha="cp_start", preserved=True)
+    _seed_checkpoint(db_path, git_sha="cp_start")
     _seed_history(db_path, n1.id, "CONTENT_ONLY", git_sha="mid_sha")
     _seed_history(db_path, n2.id, "CONTENT_ONLY", git_sha="mid_sha")
     _seed_history(db_path, n1.id, "CONTENT_ONLY", git_sha="end_sha")
@@ -474,7 +480,7 @@ def test_resolve_cutoff_explicit_sha_miss_returns_none(db_path: Path):
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
     # A checkpoint exists, but the caller asks for a different, un-indexed SHA.
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="indexed_sha", preserved=True)
+    _seed_checkpoint(db_path, git_sha="indexed_sha")
 
     _res = db.resolve_since_cutoff(db_path, since_sha="ffff0000")
     assert _res.cutoff is None
@@ -517,7 +523,7 @@ def test_since_endpoint_unindexed_sha_fails_loud(db_path: Path, mini_project: Pa
 
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="indexed_sha", preserved=True)
+    _seed_checkpoint(db_path, git_sha="indexed_sha")
     _seed_history(db_path, n.id, "CONTENT_ONLY", git_sha="indexed_sha")
 
     result = get_history_since_endpoint(sha="deadbeefcafe")
@@ -539,7 +545,7 @@ def test_since_endpoint_resolved_includes_freshness(db_path: Path, mini_project:
 
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="cp_sha", preserved=True)
+    _seed_checkpoint(db_path, git_sha="cp_sha")
     _seed_history(db_path, n.id, "CONTENT_ONLY", git_sha="cp_sha")
 
     result = get_history_since_endpoint(sha="cp_sha")
@@ -560,7 +566,7 @@ def test_recent_shas_indexed_flag(db_path: Path, mini_project: Path):
 
     n = _node("proj::mod::fn")
     db.upsert_node(db_path, n, discovery_only=False)
-    _seed_history(db_path, n.id, "CHECKPOINT", git_sha="cp_sha_001", preserved=True)
+    _seed_checkpoint(db_path, git_sha="cp_sha_001")
 
     mock_result = MagicMock()
     mock_result.returncode = 0
@@ -575,3 +581,49 @@ def test_recent_shas_indexed_flag(db_path: Path, mini_project: Path):
     by_sha = {e["sha"]: e for e in result["shas"]}
     assert by_sha["cp_sha_001"]["indexed"] is True
     assert by_sha["ghost_sha_999"]["indexed"] is False
+
+
+@workflow(
+    purpose="The commit picker marks a commit as a checkpoint when a stored 12-char checkpoint SHA prefixes it, "
+    "and as indexed when a checkpoint or a build recorded it"
+)
+def test_recent_shas_match_legacy_checkpoint_prefixes(db_path: Path, mini_project: Path):
+    from axiom_graph.viz.server import get_recent_shas, _apply_project
+
+    _apply_project(mini_project)
+    legacy, built, ghost = ("a" * 40, "b" * 40, "c" * 40)
+    n = _node("proj::mod::fn")
+    db.upsert_node(db_path, n, discovery_only=False)
+    _seed_history(db_path, n.id, "CONTENT_ONLY", git_sha=built)
+    _seed_checkpoint(db_path, git_sha=legacy[:12])
+
+    mock_result = MagicMock()
+    mock_result.returncode = 0
+    mock_result.stdout = "".join(
+        f"{sha}\x002026-04-04T10:00:00+00:00\x00{subject}\x00\x1e"
+        for sha, subject in ((legacy, "checkpointed"), (built, "built"), (ghost, "never indexed"))
+    )
+    with patch("axiom_graph.viz.nodes.subprocess.run", return_value=mock_result):
+        result = get_recent_shas()
+
+    flags = {e["sha"]: (e["is_checkpoint"], e["change_type"], e["indexed"]) for e in result["shas"]}
+    assert flags == {
+        legacy: (True, "CHECKPOINT", True),
+        built: (False, "BUILD", True),
+        ghost: (False, "BUILD", False),
+    }
+
+
+def test_index_head_and_indexed_shas_count_checkpoints(db_path: Path):
+    """A checkpoint newer than the last build row names the head; checkpoint SHAs are indexed SHAs."""
+    n = _node("proj::mod::fn")
+    db.upsert_node(db_path, n, discovery_only=False)
+    _seed_history(db_path, n.id, "CONTENT_ONLY", git_sha="sha_build")
+    _seed_checkpoint(db_path, git_sha="sha_checkpoint")
+    _seed_checkpoint(db_path, git_sha=None)
+
+    assert db.get_index_head_sha(db_path) == "sha_checkpoint"
+    assert db.get_indexed_shas(db_path) == {"sha_build", "sha_checkpoint"}
+
+    _seed_history(db_path, n.id, "CONTENT_ONLY", git_sha="sha_rebuilt")
+    assert db.get_index_head_sha(db_path) == "sha_rebuilt"

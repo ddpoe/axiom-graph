@@ -85,7 +85,7 @@ def test_frozen_section_is_not_paired_past_a_newer_change(tmp_path: Path) -> Non
     with db._connect(db_path) as conn:
         _downgrade_to_v4(conn)
 
-    assert migrations.run_migrations(db_path) == [5]
+    assert migrations.run_migrations(db_path) == [5, 6]
     assert _pair_targets(db_path, _SECTION) == set()
 
     (tmp_path / "axiom-graph.toml").write_text(_TOML, encoding="utf-8")
@@ -109,7 +109,7 @@ def test_change_newer_than_verification_gets_no_pair(tmp_path: Path) -> None:
         conn.execute("UPDATE nodes SET link_status = 'VERIFIED' WHERE id = ?", (_SECTION,))
         _downgrade_to_v4(conn)
 
-    assert migrations.run_migrations(db_path) == [5]
+    assert migrations.run_migrations(db_path) == [5, 6]
     assert _pair_targets(db_path, _SECTION) == set()
     compute_check_summary(db_path, tmp_path, full=True)
     assert _link_status(db_path, _SECTION) == "LINKED_STALE"
@@ -125,7 +125,7 @@ def test_verification_newer_than_every_change_is_paired(tmp_path: Path) -> None:
         conn.execute("DELETE FROM node_verification_targets")
         _downgrade_to_v4(conn)
 
-    assert migrations.run_migrations(db_path) == [5]
+    assert migrations.run_migrations(db_path) == [5, 6]
     assert _pair_targets(db_path, _SECTION) == {_TARGET}
     compute_check_summary(db_path, tmp_path)
     assert _link_status(db_path, _SECTION) == "VERIFIED"
@@ -148,7 +148,7 @@ def test_module_verified_member_by_member_reads_its_file_after_the_upgrade(tmp_p
         tracked = {r[0] for r in conn.execute("SELECT location FROM file_state WHERE hashed_fp IS NOT NULL")}
     assert "mod.py" in tracked
 
-    assert migrations.run_migrations(db_path) == [5]
+    assert migrations.run_migrations(db_path) == [5, 6]
     first = compute_check_summary(db_path, tmp_path)
     assert set(first.refresh.files_hashed) == tracked
 

@@ -110,8 +110,9 @@ def cmd_export(project_root: str) -> None:
 
     out_path = path.parent / "index.json"
     out_path.write_text(
-        json.dumps(dataclasses.asdict(index), indent=2, default=str),
+        json.dumps(dataclasses.asdict(index), indent=2, default=str) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     shown = out_path.relative_to(root) if out_path.is_relative_to(root) else out_path
     click.echo(f"Exported {len(nodes)} nodes and {len(edges)} edges to {shown}")

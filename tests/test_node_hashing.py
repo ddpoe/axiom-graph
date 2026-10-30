@@ -90,9 +90,13 @@ def _hashes_for_func(source: str, qualified_name: str) -> tuple[str, str | None]
 
 
 def test_docjson_composite_returns_whole_file_hash(tmp_path: Path) -> None:
+    """The doc envelope hashes the whole doc in its canonical form, not the file's bytes."""
+    from axiom_graph.index.doc_content import canonical_doc_text
+
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
-    json_text = json.dumps({"title": "T", "sections": []})
+    doc = {"title": "T", "sections": []}
+    json_text = json.dumps(doc, indent=4)
     (docs_dir / "x.json").write_text(json_text, encoding="utf-8")
 
     node = _make_node(
@@ -102,7 +106,7 @@ def test_docjson_composite_returns_whole_file_hash(tmp_path: Path) -> None:
         location="docs/x.json",
     )
     code, desc = current_node_hash(node, tmp_path)
-    expected = hash16(json_text)
+    expected = hash16(canonical_doc_text(doc))
     assert code == expected
     assert desc == expected
 

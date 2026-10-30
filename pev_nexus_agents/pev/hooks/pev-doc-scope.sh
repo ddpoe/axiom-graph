@@ -54,6 +54,20 @@
 # (the server rejects that mix anyway). edits that is null or [] counts as
 # absent: the call is checked on its top-level section_id alone.
 #
+# Cross-doc batches (axiom-graph >= 3.1): an add_section(sections=[...]) item
+# may name its own doc_id, and delete_section takes section_ids=[...]. Each
+# add item is checked under the layout's rules against its own doc_id (the
+# top-level doc_id when it names none) and its own parent_id; each id of
+# section_ids, and a top-level section_id beside it, gets the single-section
+# check. One failing item denies the call and is named (sections[i],
+# section_ids[i]). A sections or section_ids value that isn't an array, an add
+# item that isn't an object or whose doc_id isn't a non-blank one-line string,
+# and an id that isn't one, are refused. null or [] counts as absent.
+#
+# add_link / delete_link are not routed here, in any form: of the scoped
+# roles only the Auditor lists them in its agent frontmatter (the
+# audit-skill agents that also do are exempt above).
+#
 # In both layouts the audit-skill subagents (pev-audit-*) are exempt: they
 # write their own audit manifests, and their agent-frontmatter allowlists are
 # the enforcement layer.
@@ -71,32 +85,54 @@ HOOK_CWD=""
 SECTION_ID=""
 DOC_ID=""
 PARENT_ID=""
-BATCH_PARENTS=""
-BATCH_COUNT=0
 WRITE_ID=""
 DOC_FILE=""
 WRITE_ROOT=""
 EDITS_KIND=none
 EDITS_IDS=""
 EDITS_HOLE=""
+SECTIONS_KIND=none
+SECTIONS_HOLE=""
+SEC_DOCS=()
+SEC_PARENTS=()
+IDS_KIND=none
+IDS_HOLE=""
+SEC_IDS=()
 # Batch edits (update_section / patch_section, axiom-graph >= 3.0.0):
 #   EDITS_KIND  none (no edits key, null or []) | array | bad (not an array)
 #   EDITS_IDS   each item's section_id, one per line
 #   EDITS_HOLE  index of the first item without a usable section_id, else ""
+# Batch adds (add_section sections=[...]; an item's doc_id needs axiom-graph >= 3.1):
+#   SECTIONS_KIND  none | array | bad, as EDITS_KIND
+#   SEC_DOCS       bash array, each item's doc_id ("" when it names none)
+#   SEC_PARENTS    bash array, each item's parent_id ("" when none)
+#   SECTIONS_HOLE  index of the first item that isn't an object or whose
+#                  doc_id is given but isn't a non-blank one-line string
+# Batch deletes (delete_section section_ids=[...], axiom-graph >= 3.1):
+#   IDS_KIND / SEC_IDS / IDS_HOLE  the same for a list of full section ids
 eval "$(printf '%s' "$INPUT" | jq -r '
   (.tool_input // {}) as $t
   | ($t.edits | if type == "array" then . else [] end) as $e
-  | @sh "AGENT_TYPE=\(.agent_type // "")",
-    @sh "EDITS_KIND=\($t.edits | if . == null or . == [] then "none" elif type == "array" then "array" else "bad" end)",
+  | ($t.sections | if type == "array" then . else [] end) as $s
+  | ($t.section_ids | if type == "array" then . else [] end) as $ids
+  | def kind: if . == null or . == [] then "none" elif type == "array" then "array" else "bad" end;
+    def unusable: type != "string" or test("^\\s*$|[\\r\\n]");
+    @sh "AGENT_TYPE=\(.agent_type // "")",
+    @sh "EDITS_KIND=\($t.edits | kind)",
     @sh "EDITS_IDS=\([$e[] | (if type == "object" then .section_id else null end) | (if type == "string" then . else "" end)] | join("\n"))",
-    @sh "EDITS_HOLE=\([$e | to_entries[] | select((.value | type) != "object" or (.value.section_id | type) != "string" or (.value.section_id | test("^\\s*$|[\\r\\n]"))) | .key] | (first // "") | tostring)",
+    @sh "EDITS_HOLE=\([$e | to_entries[] | select((.value | type) != "object" or (.value.section_id | unusable)) | .key] | (first // "") | tostring)",
+    @sh "SECTIONS_KIND=\($t.sections | kind)",
+    "SEC_DOCS=(\([$s[] | (if type == "object" then .doc_id else null end) | (if type == "string" then . else "" end)] | @sh))",
+    "SEC_PARENTS=(\([$s[] | (if type == "object" then (.parent_id // "") else "" end) | tostring] | @sh))",
+    @sh "SECTIONS_HOLE=\([$s | to_entries[] | select((.value | type) != "object" or ((.value.doc_id // "") as $d | $d != "" and ($d | unusable))) | .key] | (first // "") | tostring)",
+    @sh "IDS_KIND=\($t.section_ids | kind)",
+    "SEC_IDS=(\([$ids[] | if type == "string" then . else "" end] | @sh))",
+    @sh "IDS_HOLE=\([$ids | to_entries[] | select(.value | unusable) | .key] | (first // "") | tostring)",
     @sh "TOOL=\(.tool_name // "")",
     @sh "HOOK_CWD=\(.cwd // "")",
     @sh "SECTION_ID=\($t.section_id // "" | tostring)",
     @sh "DOC_ID=\($t.doc_id // "" | tostring)",
     @sh "PARENT_ID=\($t.parent_id // "" | tostring)",
-    @sh "BATCH_PARENTS=\([($t.sections // [])[]? | (.parent_id // "" | tostring)] | join("\n"))",
-    @sh "BATCH_COUNT=\(($t.sections // []) | length)",
     @sh "WRITE_ID=\(($t.doc_json // {}) | (if type == "string" then (fromjson? // {}) else . end) | (.id? // "") | tostring)",
     @sh "DOC_FILE=\($t.doc_file // "" | tostring)",
     @sh "WRITE_ROOT=\($t.project_root // "" | tostring)"
@@ -181,6 +217,68 @@ EOF
   ITEM=""
 }
 
+# check_ids CHECK — a batch delete_section (section_ids=[...]). Runs CHECK on
+# every id, and on a top-level section_id sent alongside; the first failure
+# denies the call. A value that isn't an array, or an id that isn't a
+# non-blank one-line string, is refused.
+check_ids() {
+  [ "$IDS_KIND" = array ] \
+    || block "section_ids must be a JSON array of full section ids; the doc-scope check can't read this call's targets"
+  [ -z "$IDS_HOLE" ] \
+    || block "section_ids[$IDS_HOLE] is not a usable section id (not a string, empty or multi-line); every id must be the full id of the section it deletes"
+  if [ -n "$SECTION_ID" ]; then
+    ITEM="top-level section_id '$SECTION_ID': "
+    "$1" "$SECTION_ID"
+  fi
+  local i
+  for i in "${!SEC_IDS[@]}"; do
+    ITEM="section_ids[$i] '${SEC_IDS[$i]}': "
+    "$1" "${SEC_IDS[$i]}"
+  done
+  ITEM=""
+}
+
+# check_section_call CHECK — an update_section / patch_section /
+# delete_section call: its edits and section_ids batches when sent (each
+# checked whole, top-level section_id included), else the single section_id.
+check_section_call() {
+  local batch=0
+  if [ "$EDITS_KIND" != none ]; then
+    check_batch "$1"
+    batch=1
+  fi
+  if [ "$IDS_KIND" != none ]; then
+    check_ids "$1"
+    batch=1
+  fi
+  [ "$batch" = 1 ] || "$1" "$SECTION_ID"
+}
+
+# check_add CHECK — an add_section call. CHECK DOC PARENT is the layout's
+# check for one new section. A batch (sections=[...]) checks every item, each
+# against its own doc_id (or the top-level doc_id when it names none) and its
+# own parent_id; the first failure denies the call. A sections value that
+# isn't an array, or an item that isn't an object or whose doc_id isn't a
+# non-blank one-line string, is refused. sections that is null or [] counts
+# as absent: the call is the single add on its top-level doc_id and parent_id.
+check_add() {
+  if [ "$SECTIONS_KIND" = none ]; then
+    "$1" "$DOC_ID" "$PARENT_ID"
+    return
+  fi
+  [ "$SECTIONS_KIND" = array ] \
+    || block "sections must be a JSON array of section objects; the doc-scope check can't read this call's targets"
+  [ -z "$SECTIONS_HOLE" ] \
+    || block "sections[$SECTIONS_HOLE] is not a section object with a usable doc_id (a doc_id, when given, must be a non-blank one-line string); every item writes to its own doc_id or the top-level one"
+  local i doc
+  for i in "${!SEC_DOCS[@]}"; do
+    doc="${SEC_DOCS[$i]:-$DOC_ID}"
+    ITEM="sections[$i] (doc '$doc'): "
+    "$1" "$doc" "${SEC_PARENTS[$i]}"
+  done
+  ITEM=""
+}
+
 # ---------------------------------------------------------------------------
 # Directory layout
 # ---------------------------------------------------------------------------
@@ -205,7 +303,7 @@ directory_layout() {
                           owns="review (and review-shard-* docs), friction::reviewer (add_section)" ;;
     pev:pev-auditor)      role=auditor;      group=auditor
                           owns="audit and friction::auditor (add_section) inside the cycle directory, and any doc outside it" ;;
-    pev:pev-doc-reviewer) role=doc-reviewer; group=doc-review
+    pev:pev-doc-reviewer) role="doc-reviewer"; group="doc-review"
                           owns="audit::doc-review and its subsections, friction::doc-review (add_section)" ;;
     *)                    role="";           group=""
                           owns="no docs in the cycle directory" ;;
@@ -218,10 +316,11 @@ directory_layout() {
   local is_add=0
   [ "$TOOL" = "mcp__axiom-graph__axiom_graph_add_section" ] && is_add=1
 
-  # dir_check_target DOC_ID SECTION — the per-section rules for one write.
-  # Returns when the write is allowed; denies (exits) otherwise.
+  # dir_check_target DOC_ID SECTION [PARENT] — the per-section rules for one
+  # write (PARENT: an add's parent_id). Returns when the write is allowed;
+  # denies (exits) otherwise.
   dir_check_target() {
-    local target="$1" section="$2" leaf
+    local target="$1" section="$2" parent="$3" leaf
     [ -n "$target" ] || block "Could not extract doc_id from tool call"
 
     case "$target" in
@@ -256,21 +355,10 @@ directory_layout() {
       friction)
         [ -n "$group" ] || deny "friction has no group for $who"
         append_only "parent_id=\"$group\", "
-        local parents
-        if [ "$BATCH_COUNT" -gt 0 ] 2>/dev/null; then
-          parents="$BATCH_PARENTS"
-        else
-          parents="$PARENT_ID"
-        fi
-        local p
-        while IFS= read -r p || [ -n "$p" ]; do
-          case "$p" in
-            "$group"|"$group".*) ;;
-            *) deny "friction entries go under your own group: add_section(parent_id=\"$group\"), not parent_id=\"$p\"" ;;
-          esac
-        done <<EOF
-$parents
-EOF
+        case "$parent" in
+          "$group"|"$group".*) ;;
+          *) deny "friction entries go under your own group: add_section(parent_id=\"$group\"), not parent_id=\"$parent\"" ;;
+        esac
         return 0
         ;;
       architect)
@@ -291,21 +379,10 @@ EOF
         # The Doc Reviewer's part of audit is doc-review and its subsections;
         # the rest (impact-report, changes-summary, progress) is the Auditor's.
         if [ "$is_add" = 1 ]; then
-          local aparents ap
-          if [ "$BATCH_COUNT" -gt 0 ] 2>/dev/null; then
-            aparents="$BATCH_PARENTS"
-          else
-            aparents="$PARENT_ID"
-          fi
-          while IFS= read -r ap || [ -n "$ap" ]; do
-            case "$ap" in
-              doc-review|doc-review.*) ;;
-              *) deny "new audit sections go under doc-review: add_section(parent_id=\"doc-review\"), not parent_id=\"$ap\"" ;;
-            esac
-          done <<EOF
-$aparents
-EOF
-          return 0
+          case "$parent" in
+            doc-review|doc-review.*) return 0 ;;
+          esac
+          deny "new audit sections go under doc-review: add_section(parent_id=\"doc-review\"), not parent_id=\"$parent\""
         fi
         case "$section" in
           doc-review|doc-review.*) return 0 ;;
@@ -327,17 +404,18 @@ EOF
     dir_check_target "$target" "$section"
   }
 
+  # dir_check_add DOC_ID PARENT — one new section (an add_section target).
+  dir_check_add() {
+    dir_check_target "$1" "" "$2"
+  }
+
   case "$TOOL" in
     mcp__axiom-graph__axiom_graph_update_section|mcp__axiom-graph__axiom_graph_patch_section|mcp__axiom-graph__axiom_graph_delete_section)
-      if [ "$EDITS_KIND" != none ]; then
-        check_batch dir_check_section
-      else
-        dir_check_section "$SECTION_ID"
-      fi
+      check_section_call dir_check_section
       exit 0
       ;;
     mcp__axiom-graph__axiom_graph_add_section)
-      dir_check_target "$DOC_ID" ""
+      check_add dir_check_add
       exit 0
       ;;
     mcp__axiom-graph__axiom_graph_write_doc)
@@ -385,7 +463,7 @@ instance_layout() {
   local own
   case "$AGENT_TYPE" in
     pev:pev-reviewer)     own=review ;;
-    pev:pev-doc-reviewer) own=doc-review ;;
+    pev:pev-doc-reviewer) own="doc-review" ;;
     *) block "Doc-scope violation — during a /pev-instance run only the Reviewer and the Doc Reviewer write docs: pev-reviewer may write $CYCLE_DOC_ID::review and its subsections, pev-doc-reviewer $CYCLE_DOC_ID::doc-review and its subsections. ${AGENT_TYPE#pev:} may write nothing." ;;
   esac
   local allowed="$CYCLE_DOC_ID::$own"
@@ -401,30 +479,22 @@ instance_layout() {
     ideny "target '$1' is not your section of the checkin"
   }
 
+  # inst_check_add DOC_ID PARENT — one new section: in the checkin, under
+  # the agent's own section.
+  inst_check_add() {
+    [ "$1" = "$CYCLE_DOC_ID" ] || ideny "target '$1' is not the checkin '$CYCLE_DOC_ID'"
+    case "$2" in
+      "$own"|"$own".*) return 0 ;;
+    esac
+    ideny "new sections go under your own section: add_section(parent_id=\"$own\"), not parent_id=\"$2\""
+  }
+
   case "$TOOL" in
     mcp__axiom-graph__axiom_graph_update_section|mcp__axiom-graph__axiom_graph_patch_section|mcp__axiom-graph__axiom_graph_delete_section)
-      if [ "$EDITS_KIND" != none ]; then
-        check_batch inst_check_section
-      else
-        inst_check_section "$SECTION_ID"
-      fi
+      check_section_call inst_check_section
       ;;
     mcp__axiom-graph__axiom_graph_add_section)
-      [ "$DOC_ID" = "$CYCLE_DOC_ID" ] || ideny "target '$DOC_ID' is not the checkin '$CYCLE_DOC_ID'"
-      local parents p
-      if [ "$BATCH_COUNT" -gt 0 ] 2>/dev/null; then
-        parents="$BATCH_PARENTS"
-      else
-        parents="$PARENT_ID"
-      fi
-      while IFS= read -r p || [ -n "$p" ]; do
-        case "$p" in
-          "$own"|"$own".*) ;;
-          *) ideny "new sections go under your own section: add_section(parent_id=\"$own\"), not parent_id=\"$p\"" ;;
-        esac
-      done <<EOF
-$parents
-EOF
+      check_add inst_check_add
       ;;
     mcp__axiom-graph__axiom_graph_write_doc)
       ideny "write_doc would replace a whole document"
@@ -480,14 +550,11 @@ legacy_check_section() {
 
 case "$TOOL" in
   mcp__axiom-graph__axiom_graph_update_section|mcp__axiom-graph__axiom_graph_patch_section|mcp__axiom-graph__axiom_graph_delete_section)
-    if [ "$EDITS_KIND" != none ]; then
-      check_batch legacy_check_section
-    else
-      legacy_check_section "$SECTION_ID"
-    fi
+    check_section_call legacy_check_section
     ;;
   mcp__axiom-graph__axiom_graph_add_section)
-    legacy_check_target "$DOC_ID"
+    # legacy_check_target ignores the PARENT argument check_add passes.
+    check_add legacy_check_target
     ;;
   mcp__axiom-graph__axiom_graph_write_doc)
     block "PEV subagents do not write whole documents. The cycle manifest '$CYCLE_DOC_ID' already exists — edit it with axiom_graph_update_section, axiom_graph_patch_section or axiom_graph_add_section."

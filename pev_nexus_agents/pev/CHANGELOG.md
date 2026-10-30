@@ -8,7 +8,7 @@ The PEV plugin drives the `axiom-graph` MCP server, so each plugin release has a
 
 | PEV plugin              | Requires axiom-graph |
 |-------------------------|----------------------|
-| 2.0.0                   | ≥ 3.0.0              |
+| 2.0.0 – 2.0.1           | ≥ 3.0.0              |
 | 1.4.1                   | ≥ 2.3.0              |
 | 1.4.0                   | ≥ 2.2.0              |
 | 1.2.0 – 1.3.0           | ≥ 2.1.0              |
@@ -36,6 +36,16 @@ The PEV plugin drives the `axiom-graph` MCP server, so each plugin release has a
 | Inline progress records | `progress` / `agent_progress` records in the main session log | `total_tokens:` / `subagent_tokens:` lines in the Agent tool result | before 2.1.286 (boundary not recorded) | all versions |
 
 The session log itself lives at `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`. Claude Code relocates the file when the session changes directory (`relocated` and `worktree-state` records), so a session started in the main checkout can end up under a worktree's folder and the reverse, and the slug's drive-letter case varies (`C--…` and `c--…` both occur on Windows). `--find-cycle` therefore searches every project folder and reads each log in full. It matches a session only when the session dispatches a PEV agent (`pev-*`) for the cycle, and it keeps only the calls attributed to that cycle: a call that names a cycle id moves the session's current cycle to the id it names most, and a call that names none stays with the current one. Agent types are plugin-namespaced (`pev:pev-builder`) and are normalised to the bare name.
+
+## [Unreleased]
+
+## [2.0.1] — 2026-10-30
+
+> **Requires axiom-graph ≥ 3.0.0** (see [Compatibility](#compatibility)). Patch: no consumer action. The hook change below takes effect with axiom-graph 3.1.0, the first version with the cross-doc batch forms.
+
+### Changed
+
+- **The doc-scope hook checks every target of the cross-doc batch forms.** axiom-graph 3.1.0 lets an `add_section(sections=[...])` item name its own `doc_id` and adds `delete_section(section_ids=[...])`. `hooks/pev-doc-scope.sh` now checks each add item against its own doc (the top-level `doc_id` when it names none) and its own `parent_id`, and each id of `section_ids` (plus a top-level `section_id` beside it), under the layout's existing rules, in all three layouts. One item outside the agent's scope denies the call and the message names it (`sections[1]`, `section_ids[0]`). A `sections` or `section_ids` value that isn't an array, an add item that isn't an object or whose `doc_id` isn't a non-blank one-line string, and a section id that isn't one, are refused. A batch that mixes docs is judged item by item, so a Builder can add to its own doc and its own friction group in one call. No compatibility change: a server without these forms rejects the keys, so the hook only reads them.
 
 ## [2.0.0] — 2026-10-07
 

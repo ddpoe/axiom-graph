@@ -28,7 +28,7 @@ Public surface (helpers and diff):
 Layering invariants (per ADR-019; enforced by ``tools/check_layering.py``):
     Allowed imports: ``axiom_graph.config``, ``axiom_graph.index.*``,
     ``axiom_graph.docjson.parse``, ``axiom_graph.docjson.render_agent``,
-    and stdlib.  Never ``axiom_graph.mcp.*``.
+    ``axiom_graph.docjson.fields``, and stdlib.  Never ``axiom_graph.mcp.*``.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -51,6 +52,7 @@ from axiom_annotations import AutoStep, Step, task, workflow
 
 from axiom_graph.config import AxiomGraphConfig, config_scope
 from axiom_graph.docjson import parse as json_doc_scanner
+from axiom_graph.docjson.fields import field_note, matches_where, read_fields
 from axiom_graph.scanners import node_hashing
 from axiom_graph.docjson.render_agent import (
     LINKED_NODES_CLOSE,
@@ -59,8 +61,9 @@ from axiom_graph.docjson.render_agent import (
     _render_doc_meta,
     _render_section_block,
     linked_nodes,
+    section_tag_note,
 )
-from axiom_graph.index import db, doc_ids, doc_stamps
+from axiom_graph.index import db, doc_content, doc_ids, doc_stamps
 from axiom_graph.index.doc_io import dumps_doc_json, lock_docs, save_doc_json
 from axiom_graph.index.doc_lock import DocLockTimeout
 from axiom_graph.index.git_utils import read_file_at_baseline
@@ -381,7 +384,7 @@ def load_doc_json(db_path: Path, root: Path, doc_node_id: str) -> tuple[dict, Pa
     json_file = root / doc_node.location
     if not json_file.exists():
         return f"ERROR: JSON doc file not found: {json_file}"
-    data = json.loads(json_file.read_text(encoding="utf-8"))
+    data = doc_content.read_doc_json(json_file)
     return (data, json_file, doc_node)
 
 
@@ -595,7 +598,7 @@ def _prepare_write(
     pre_dicts: dict[str, dict] = {}
     if pre_text is not None:
         try:
-            pre_dicts = doc_stamps.flatten_section_dicts(json.loads(pre_text).get("sections") or [])
+            pre_dicts = doc_stamps.flatten_section_dicts(doc_content.loads_doc_json(pre_text).get("sections") or [])
         except (json.JSONDecodeError, AttributeError):
             pre_dicts = {}
     pre_sections = {dot: sec.get("content") or "" for dot, sec in pre_dicts.items()}
@@ -1405,7 +1408,17 @@ def read_content_file(root: Path, file_path: str, param: str = "content_file") -
 
 
 def _resolve_text_input(root: Path, inline: str | None, file_path: str | None, inline_name: str, file_name: str):
-    """Pick inline text or a file's text; both at once is an input error."""
+    """Pick inline text or a file's text; both at once is an input error.
+
+    Inline text may also be given in the on-disk line layout (an array of
+    lines, a line optionally a list of sentences); it is decoded to the
+    logical string here, at the API boundary.
+    """
+    if isinstance(inline, list):
+        try:
+            inline = doc_content.decode_content(inline)
+        except doc_content.ContentFormatError as exc:
+            raise WriteInputError(f"'{inline_name}': {exc}") from None
     if file_path is None:
         return inline
     if inline is not None:
@@ -1457,16 +1470,19 @@ def _edited_region(content: str, start: int, end: int) -> str:
 
 
 def _doc_id_from_args(arguments: dict) -> str | None:
-    """Name the doc a write tool call targets, from its bound arguments."""
+    """Name the doc a write tool call targets, from its bound arguments.
+
+    ``None`` for the batch forms that run on the shared engine
+    (``add_section(sections=...)``, ``delete_section(section_ids=...)``,
+    ``add_link`` / ``delete_link(links=...)``): the engine locks every doc
+    they touch in one sorted acquisition.
+    """
+    if any(arguments.get(k) is not None for k in ("sections", "section_ids", "links")):
+        return None
     doc_id = arguments.get("doc_id")
     if isinstance(doc_id, str) and doc_id:
         return doc_id
     section_id = arguments.get("section_id")
-    if not (isinstance(section_id, str) and section_id):
-        for item in arguments.get("links") or []:
-            if isinstance(item, dict) and isinstance(item.get("section_id"), str):
-                section_id = item["section_id"]
-                break
     if not (isinstance(section_id, str) and section_id):
         return None
     root = Path(arguments["project_root"]).resolve()
@@ -1975,6 +1991,14 @@ def axiom_graph_write_doc(
     for key in ("title", "sections"):
         if key not in data:
             return f"ERROR: doc_json missing required key '{key}'"
+    # Content may arrive in the on-disk line layout; in memory it is the logical string.
+    doc_content.decode_doc(data)
+    for dot, sec in doc_stamps.flatten_section_dicts(data.get("sections") or []).items():
+        if sec.get("content") is not None and not isinstance(sec.get("content"), str):
+            return (
+                f"ERROR: section '{dot}' content must be a string or an array of lines "
+                "(strings, or lists of sentence strings)"
+            )
 
     return _save_new_doc(path, root, data, docs_root, expected_hash=expected_hash)
 
@@ -2409,7 +2433,9 @@ def _pack_read(
             if stopped:
                 omitted.append(sec["id"])
                 continue
-            block = _render_section_block(path, target.doc_id, sec, linked=shown_status.linked[sec["id"]], tag=tag)
+            block = _render_section_block(
+                path, target.doc_id, sec, linked=shown_status.linked[sec["id"]], tag=tag, show_tags=True
+            )
             start = offset if first_section else 0
             block = block[start:]
             first_section = False
@@ -2455,10 +2481,26 @@ def _pack_read(
     return body
 
 
+def _tag_list(value: str | list[str] | None) -> list[str]:
+    """A tag filter argument as a list: one tag, several, or none."""
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else [t for t in value if t]
+
+
+def _doc_tags(doc: dict) -> list[str]:
+    """A ``docs`` row's tags, from its JSON ``tags`` column."""
+    try:
+        tags = json.loads(doc.get("tags") or "[]")
+    except (TypeError, ValueError):
+        tags = []
+    return [str(t) for t in tags]
+
+
 @task(
-    purpose="Render one page of the indexed-doc listing, filtered by prefix and bounded by max_results and "
-    "max_chars, ending with the next offset when docs remain",
-    inputs="db path, max_chars, offset, max_results, prefix",
+    purpose="Render one page of the indexed-doc listing with each doc's tags, filtered by prefix, by tags a doc "
+    "has and tags it lacks, and bounded by max_results and max_chars, ending with the next offset when docs remain",
+    inputs="db path, max_chars, offset, max_results, prefix, tag, without_tag",
     outputs="One line per doc plus a next-offset line",
 )
 def _list_docs_page(
@@ -2467,8 +2509,13 @@ def _list_docs_page(
     offset: int,
     max_results: int | None,
     prefix: str | None,
+    tag: str | list[str] | None = None,
+    without_tag: str | list[str] | None = None,
 ) -> str:
     """Render one page of ``doc_id="list"``.
+
+    Each line is ``{doc id}  {title}  [tags: a, b]  [{file}]``; the tag
+    note is left out for a doc without tags.
 
     Args:
         path: Path to the axiom-graph DB.
@@ -2477,6 +2524,8 @@ def _list_docs_page(
         max_results: Most docs to return, or ``None``.
         prefix: Keep only doc ids starting with it, with or without the
             ``project::`` part.
+        tag: Keep only docs that have this tag, or every tag of a list.
+        without_tag: Drop docs that have this tag, or any tag of a list.
 
     Returns:
         One line per doc, then a next-offset line when docs remain.
@@ -2488,6 +2537,11 @@ def _list_docs_page(
         docs = [d for d in docs if d["id"].startswith(prefix) or d["id"].split("::", 1)[-1].startswith(prefix)]
         if not docs:
             return f"(no docs match prefix '{prefix}')"
+    need, refuse = set(_tag_list(tag)), set(_tag_list(without_tag))
+    if need or refuse:
+        docs = [d for d in docs if need <= set(_doc_tags(d)) and not refuse & set(_doc_tags(d))]
+        if not docs:
+            return "(no docs match the tag filters)"
     total = len(docs)
     if offset >= total:
         return f"(no docs at offset {offset}; {total} in total)"
@@ -2498,7 +2552,12 @@ def _list_docs_page(
         # Doc ids already start with their docs root (``docs/...``,
         # ``.pev/...``); the file path is listed as well so the id can be
         # matched to a file on disk.
-        line = f"{d['id']}  {d['title']}" + (f"  [{d['file_path']}]" if d.get("file_path") else "")
+        tags = _doc_tags(d)
+        line = (
+            f"{d['id']}  {d['title']}"
+            + (f"  [tags: {', '.join(tags)}]" if tags else "")
+            + (f"  [{d['file_path']}]" if d.get("file_path") else "")
+        )
         if max_chars is not None and lines and used + 1 + len(line) > max_chars:
             break
         used += len(line) + (1 if lines else 0)
@@ -2526,23 +2585,37 @@ def _subtree_size(sizes: dict[str, int], order: list[str], sec_id: str) -> int:
 
 
 @task(
-    purpose="Render read targets as a section outline -- one line per section with its full id, heading, rendered "
-    "subtree size, child count and any non-VERIFIED status -- cut at a line boundary by the character budget",
-    inputs="db path, read targets, max_chars",
-    outputs="Outline text, with an omitted-ids hint when the budget cuts it",
+    purpose="Render read targets as a section outline -- one line per section down to an optional depth with its "
+    "full id, heading, rendered subtree size, child count, the requested **Label.** fields, its tags and any "
+    "non-VERIFIED status, keeping only the sections a where filter matches -- cut at a line boundary by the "
+    "character budget",
+    inputs="db path, read targets, max_chars, depth, fields, where",
+    outputs="Outline text, with an omitted-ids hint (repeating depth, fields and where) when the budget cuts it",
 )
 def _pack_outline(
-    path: Path, targets: list["_ReadTarget | str"], max_chars: int | None, shown_status: _ReadShown
+    path: Path,
+    targets: list["_ReadTarget | str"],
+    max_chars: int | None,
+    shown_status: _ReadShown,
+    depth: int | None = None,
+    fields: list[str] | None = None,
+    where: dict[str, str | list[str]] | None = None,
 ) -> str:
     """Render read targets as an outline: section ids, headings and sizes, no bodies.
 
     Each doc opens with a header line (doc id, title, section count, total
     rendered size).  Each section line is indented by depth and gives the
     section's full id, heading and the rendered size of its subtree -- the
-    count a ``read_doc`` of that section spends against ``max_chars``.  A
-    line ends with ``[STATUS]`` only when the section's own or link status
-    is not VERIFIED; so does a doc's header line, for its envelope.  Hints
-    are not counted against the budget.
+    count a ``read_doc`` of that section spends against ``max_chars`` --
+    then the requested fields as ``Name: value``, then ``[tags: ...]`` when
+    the section has tags.  A line ends with ``[STATUS]`` only when the
+    section's own or link status is not VERIFIED; so does a doc's header
+    line, for its envelope.  Hints are not counted against the budget.
+
+    Fields are the ``**Label.** value`` lines of a section's own indexed
+    body (:mod:`axiom_graph.docjson.fields`).  With *where*, only the
+    sections that match are listed (at their usual indent, ancestors not
+    added) and each doc header ends its counts with ``N matching``.
 
     Args:
         path: Path to the axiom-graph DB.
@@ -2551,6 +2624,14 @@ def _pack_outline(
         shown_status: The read's refresh and linked nodes
             (:func:`_refresh_read_targets`), naming every section of each
             target doc.
+        depth: List only sections at most this many levels below each
+            target's shallowest section (``1``: that level alone); ``None``
+            lists the whole tree.  Sizes and subsection counts still cover
+            what is not listed, and unlisted sections are not omissions.
+        fields: Labels whose values each line shows, in this order; a
+            section without a label leaves it off its line.
+        where: Label -> value (or list of values, any of which will do);
+            only sections where every label has a wanted value are listed.
 
     Returns:
         The outline, with an omitted-ids hint when cut.
@@ -2562,7 +2643,28 @@ def _pack_outline(
     stopped = False
     omitted: list[str] = []
     late_errors: list[str] = []
-    total = sum(len(t.sections) for t in targets if isinstance(t, _ReadTarget))
+    read = bool(fields) or bool(where)
+
+    def _listed(target: _ReadTarget) -> list[tuple[dict, str]]:
+        """The sections the outline lists, each with its field note.
+
+        All of the target's sections, or those within *depth* of its top
+        level, then only those *where* matches.
+        """
+        base = min((s["depth"] for s in target.sections), default=0)
+        rows: list[tuple[dict, str]] = []
+        for s in target.sections:
+            if depth is not None and s["depth"] - base >= depth:
+                continue
+            found = read_fields(s.get("content") or "") if read else {}
+            if where and not matches_where(found, where):
+                continue
+            rows.append((s, field_note(found, fields)))
+        return rows
+
+    listings = {i: _listed(t) for i, t in enumerate(targets) if isinstance(t, _ReadTarget)}
+    # Counts only listed sections, so the hint's "N of M" leaves out what depth and where hide.
+    total = sum(len(rows) for rows in listings.values())
 
     def _emit(text: str) -> None:
         nonlocal used
@@ -2578,13 +2680,19 @@ def _pack_outline(
                 _emit(_DOC_SEPARATOR)
             _emit(target)
             continue
+        base = min((s["depth"] for s in target.sections), default=0)
+        listed = listings[i]
         if stopped:
-            omitted.extend(s["id"] for s in target.sections)
+            omitted.extend(s["id"] for s, _ in listed)
             continue
         doc_secs = db.get_doc_sections(path, target.doc_id)
         order = [s["id"] for s in doc_secs]
         sizes = {
-            s["id"]: len(_render_section_block(path, target.doc_id, s, linked=shown_status.linked[s["id"]], tag=rr.tag))
+            s["id"]: len(
+                _render_section_block(
+                    path, target.doc_id, s, linked=shown_status.linked[s["id"]], tag=rr.tag, show_tags=True
+                )
+            )
             for s in doc_secs
         }
         children: dict[str, int] = {}
@@ -2595,7 +2703,6 @@ def _pack_outline(
         meta = _render_doc_meta(target.doc_id, tags, file_path, rr.tag(target.doc_id))
         # The length of a whole-doc read: header, meta line and every block, newline-joined.
         doc_total = len(_render_doc_header(target.title)) + len(meta) + sum(sizes.values()) + len(doc_secs) + 1
-        base = min((s["depth"] for s in target.sections), default=0)
 
         mark = len(out)
         if i > 0:
@@ -2603,12 +2710,13 @@ def _pack_outline(
         if target.note:
             _emit(target.note)
         tag_note = f"  [tags: {', '.join(tags)}]" if tags else ""
+        match_note = f", {len(listed)} matching" if where else ""
         _emit(
-            f"{target.doc_id}  {target.title}  ({len(doc_secs)} sections, {doc_total:,} chars){tag_note}"
+            f"{target.doc_id}  {target.title}  ({len(doc_secs)} sections, {doc_total:,} chars{match_note}){tag_note}"
             f"{rr.tag(target.doc_id)}"
         )
         shown_here = 0
-        for sec in target.sections:
+        for sec, note in listed:
             sid = sec["id"]
             if stopped:
                 omitted.append(sid)
@@ -2617,7 +2725,10 @@ def _pack_outline(
             detail = f"{_subtree_size(sizes, order, sid):,} chars"
             if n_children:
                 detail += f", {n_children} subsection{'s' if n_children != 1 else ''}"
-            line = f"{'  ' * (sec['depth'] - base)}- {sid}  {sec['heading']}  ({detail}){rr.tag(sid)}"
+            line = (
+                f"{'  ' * (sec['depth'] - base)}- {sid}  {sec['heading']}  ({detail}){note}"
+                f"{section_tag_note(sec)}{rr.tag(sid)}"
+            )
             if max_chars is None or used + 1 + len(line) <= max_chars:
                 _emit(line)
                 shown += 1
@@ -2631,10 +2742,17 @@ def _pack_outline(
 
     hints: list[str] = []
     if omitted:
+        again = "outline=True"
+        if fields:
+            again += f", fields={json.dumps(fields, ensure_ascii=False)}"
+        if where:
+            again += f", where={json.dumps(where, ensure_ascii=False)}"
+        if depth is not None:
+            again += f", depth={depth}"
         hints.append(
             f"[read_doc outline: {shown} of {total} sections shown (max_chars={max_chars}); "
             f"{len(omitted)} omitted. Outline the rest with section_ids={json.dumps(_drop_covered(omitted))}, "
-            f"outline=True]"
+            f"{again}]"
         )
     body = "\n".join(out)
     tail = late_errors + hints
@@ -2643,11 +2761,45 @@ def _pack_outline(
     return body
 
 
+def _outline_filter_error(outline: bool, fields: object, where: object) -> str | None:
+    """Check read_doc's ``fields`` / ``where`` arguments.
+
+    Args:
+        outline: Whether the read is an outline (the only kind they apply to).
+        fields: The ``fields`` argument as passed.
+        where: The ``where`` argument as passed.
+
+    Returns:
+        An ``ERROR`` string naming what is wrong, or ``None`` when both are
+        absent or well formed.
+    """
+    if fields is None and where is None:
+        return None
+    if not outline:
+        return "ERROR: fields / where apply to outline=True only"
+    if fields is not None and (not isinstance(fields, list) or not all(isinstance(f, str) for f in fields)):
+        return 'ERROR: fields must be a list of label names, e.g. ["Owner", "Due"]'
+    if where is None:
+        return None
+    if not isinstance(where, dict) or not where:
+        return 'ERROR: where must be a non-empty map of label to value, e.g. {"State": "open"}'
+    for label, wanted in where.items():
+        ok = isinstance(wanted, str) or (
+            isinstance(wanted, list) and wanted and all(isinstance(v, str) for v in wanted)
+        )
+        if not isinstance(label, str) or not ok:
+            return (
+                f"ERROR: where[{label!r}] must be a string or a non-empty list of strings, "
+                'e.g. {"State": ["open", "blocked"]}'
+            )
+    return None
+
+
 @workflow(
     purpose="Read DocJSON docs, sections or the doc list as Markdown within a character budget, naming what to "
     "read next when output is cut",
     inputs="project root; doc_id / doc_ids / section_ids / section slug; max_chars, offset, max_results, prefix, "
-    "outline",
+    "tag, without_tag, outline, depth, fields, where",
     outputs="Rendered Markdown with budget hints, a section outline, a doc-list page, or an ERROR string",
 )
 def axiom_graph_read_doc(
@@ -2661,6 +2813,11 @@ def axiom_graph_read_doc(
     max_results: int | None = None,
     prefix: str | None = None,
     outline: bool = False,
+    tag: str | list[str] | None = None,
+    without_tag: str | list[str] | None = None,
+    depth: int | None = None,
+    fields: list[str] | None = None,
+    where: dict[str, str | list[str]] | None = None,
 ) -> str:
     """Read DocJSON documents as Markdown, within a character budget.
 
@@ -2679,19 +2836,40 @@ def axiom_graph_read_doc(
     pass as ``section_ids`` next; a single section larger than the budget
     is cut and ends with the ``offset`` to resume from.
 
+    A section with tags of its own shows them after the id comment on its
+    heading line: ``## Heading  <!-- id: ... -->  [tags: a, b]``.
+
     With ``outline=True`` the same targets come back as a section tree
     instead of bodies: a header line per doc (id, title, section count,
     total size, and its tags when it has any), then one line per section,
     indented by depth, with its
     full id, heading, the rendered size of its subtree (what a read of it
-    spends against ``max_chars``), its subsection count when non-zero, and
-    ``[STATUS]`` when its node is not VERIFIED.
+    spends against ``max_chars``), its subsection count when non-zero, its
+    tags as ``[tags: a, b]``, and ``[STATUS]`` when its node is not
+    VERIFIED.
+
+    An outline can also read ``**Label.** value`` lines in each section's
+    own body.  ``fields=["Owner", "Due"]`` adds ``Owner: ops  Due: friday``
+    to each line (a label the section lacks is left off), and
+    ``where={"State": "open"}`` lists only the sections whose ``State`` is
+    ``open``; each doc header then ends its counts with ``N matching``.  A
+    label is bold text ending in a period that starts a line (after a list
+    marker or ``>``) or follows ``—``, ``–``, ``|`` or ``;`` on the line, so
+    ``**Owner.** `ops` — **State.** `open``` holds two.  Its value is the
+    rest of the line up to the next label, trimmed, with one leading
+    separator, one trailing separator and enclosing backticks removed.
+    Labels match in any case, values exactly; lines in code fences are
+    skipped.
+
+    The doc list (``doc_id="list"``) gives one line per doc:
+    ``{id}  {title}  [tags: a, b]  [{file}]``.
 
     Args:
         project_root: Absolute path to the indexed project.
         doc_id: Full doc node ID, e.g. ``myproject::docs/architecture``.
             Pass ``"list"`` to list the indexed docs (paged with
-            ``max_results`` / ``offset``, filtered with ``prefix``).
+            ``max_results`` / ``offset``, filtered with ``prefix``,
+            ``tag`` and ``without_tag``).
         section: Optional short slug to read one section and its children,
             e.g. ``"problem"`` or ``"architecture"``.  The slug is matched
             against the dot-path after the last ``::``, exactly first, then
@@ -2711,12 +2889,28 @@ def axiom_graph_read_doc(
         max_results: For ``doc_id="list"``, the most docs to return.
         prefix: For ``doc_id="list"``, keep only doc IDs starting with it,
             with or without the ``project::`` part.
-        outline: List the section tree (ids, headings, sizes, non-VERIFIED
-            statuses) instead of the bodies.  Not valid with
+        outline: List the section tree (ids, headings, sizes, tags,
+            non-VERIFIED statuses) instead of the bodies.  Not valid with
             ``doc_id="list"`` or a non-zero ``offset``.
+        tag: For ``doc_id="list"``, keep only docs that have this tag, or
+            every tag of a list.
+        without_tag: For ``doc_id="list"``, drop docs that have this tag,
+            or any tag of a list -- e.g. ``["completed", "archived"]``.
+        depth: With ``outline=True``, list only this many levels of the
+            tree, counted from each target's top level (``1``: the top level
+            alone).  Sizes and subsection counts still cover the levels
+            below.
+        fields: With ``outline=True``, the ``**Label.**`` names whose values
+            each line shows, in this order -- e.g. ``["Owner", "Due"]``.
+        where: With ``outline=True``, keep only sections whose labels have
+            these values: label -> one value or a list of values (any of
+            them); every label must match -- e.g. ``{"State": "open"}`` or
+            ``{"State": ["open", "blocked"]}``.  A budget-cut outline's hint
+            repeats ``fields`` and ``where``.
     """
     logger.debug(
-        "axiom_graph_read_doc: doc_id=%s, section=%s, batch=%s, section_ids=%s, max_chars=%s, offset=%s, outline=%s",
+        "axiom_graph_read_doc: doc_id=%s, section=%s, batch=%s, section_ids=%s, max_chars=%s, offset=%s, outline=%s, "
+        "depth=%s, fields=%s, where=%s",
         doc_id,
         section,
         len(doc_ids) if doc_ids else "no",
@@ -2724,12 +2918,17 @@ def axiom_graph_read_doc(
         max_chars,
         offset,
         outline,
+        depth,
+        fields,
+        where,
     )
     口 = Step(
         step_num=1,
-        name="Validate budget and offset",
-        purpose="Reject a non-positive max_chars, a negative offset, or an offset with outline before touching "
-        "the index",
+        name="Validate budget, offset, depth, fields and where",
+        purpose="Reject a non-positive max_chars, a negative offset, an offset with outline, a depth without "
+        "outline or below 1, fields / where without outline, a fields value that is not a list of strings, a "
+        "where that is not a non-empty map of labels to a string or list of strings, or a tag filter outside the "
+        "doc list, before touching the index",
     )
     if max_chars is not None and max_chars <= 0:
         return "ERROR: max_chars must be positive, or None to disable the budget"
@@ -2737,6 +2936,15 @@ def axiom_graph_read_doc(
         return "ERROR: offset must be >= 0"
     if outline and offset:
         return "ERROR: offset does not apply to outline=True -- an outline is cut by section, not by character"
+    if depth is not None and not outline:
+        return "ERROR: depth applies to outline=True only"
+    if (tag is not None or without_tag is not None) and (doc_id != "list" or doc_ids is not None or section_ids):
+        return 'ERROR: tag / without_tag apply to doc_id="list" only'
+    if depth is not None and depth < 1:
+        return "ERROR: depth must be >= 1"
+    filter_error = _outline_filter_error(outline, fields, where)
+    if filter_error:
+        return filter_error
 
     path = require_db(project_root)
 
@@ -2771,7 +2979,7 @@ def axiom_graph_read_doc(
             if outline:
                 return 'ERROR: outline=True does not apply to doc_id="list", which already lists docs'
             口 = AutoStep(step_num=4, name="List docs")
-            page = _list_docs_page(path, max_chars, offset, max_results, prefix)
+            page = _list_docs_page(path, max_chars, offset, max_results, prefix, tag, without_tag)
             return page
         elif not doc_id:
             return "ERROR: pass doc_id, doc_ids, or section_ids"
@@ -2798,7 +3006,9 @@ def axiom_graph_read_doc(
                 return first
             sec0 = first.sections[0]
             length = len(
-                _render_section_block(path, first.doc_id, sec0, linked=shown.linked[sec0["id"]], tag=shown.refresh.tag)
+                _render_section_block(
+                    path, first.doc_id, sec0, linked=shown.linked[sec0["id"]], tag=shown.refresh.tag, show_tags=True
+                )
             )
             if offset >= length:
                 return f"ERROR: offset {offset} is past the end of section {first.sections[0]['id']} ({length} chars)"
@@ -2807,7 +3017,7 @@ def axiom_graph_read_doc(
             text = _pack_read(path, targets, max_chars, offset, shown)
             return _with_read_notes(text, shown)
         口 = AutoStep(step_num=9, name="Render outline")
-        text = _pack_outline(path, targets, max_chars, shown)
+        text = _pack_outline(path, targets, max_chars, shown, depth, fields, where)
         return _with_read_notes(text, shown)
 
 
@@ -2827,6 +3037,17 @@ class _DocEdit:
     renamed: bool = False
     #: This doc's rename link-rewrite results (files left unchecked or unrewritten).
     link_patches: list[LinkPatchResult] = field(default_factory=list)
+    #: Dot-paths of the sections an item removed (their index rows are cleaned up at the save).
+    deleted: list[str] = field(default_factory=list)
+    #: Dot-paths whose links an item changed.
+    link_targets: set[str] = field(default_factory=set)
+    #: Colliding dot-paths of the doc before the call (:func:`_dot_path_counts`), once an add item computed them.
+    collisions_before: dict[str, int] | None = None
+
+    @property
+    def changed(self) -> bool:
+        """Whether an item changed this doc (one whose items all changed nothing is not saved)."""
+        return bool(self.targets or self.link_targets or self.deleted or self.renamed)
 
     def move(self, moves: dict[str, str]) -> None:
         """Record renames (current dot-path -> new dot-path), composing them with earlier ones."""
@@ -2983,6 +3204,12 @@ def _parse_patch_item(root: Path, item: dict) -> dict | str:
     new_string = item.get("new_string")
     anchor = item.get("anchor")
     old_string = item.get("old_string")
+    if isinstance(new_string, list):
+        # The on-disk line layout is accepted as input and decoded here.
+        try:
+            new_string = doc_content.decode_content(new_string)
+        except doc_content.ContentFormatError as exc:
+            return f"ERROR: 'new_string': {exc}"
     if item.get("content_file") is not None:
         if new_string:
             return "ERROR: provide 'new_string' or 'content_file', not both"
@@ -3087,73 +3314,150 @@ def _save_doc_edit(path: Path, root: Path, doc: _DocEdit, prepared: _PreWrite | 
         path,
         root,
         doc.project_part,
-        cleanup_doc_node_id=doc.doc_node_id if doc.renamed else None,
+        cleanup_doc_node_id=doc.doc_node_id if doc.renamed or doc.deleted else None,
         doc_node_id=doc.doc_node_id,
         renames=doc.renames,
         targets=set(doc.targets),
+        link_targets=set(doc.link_targets) or None,
         addresses=doc.addresses_arg(),
         prepared=prepared,
         link_patches=doc.link_patches,
     )
 
 
-@task(
-    purpose="Apply a batch of update_section / patch_section items across any number of docs, all or none: parse "
-    "every item, lock every touched doc (and every doc a rename re-points) in one sorted acquisition, apply the "
-    "items in order, validate every doc's addresses, then save and re-index each file once",
-    inputs="db path, project root, edit items, the tool's item keys, parser, applier and result renderer",
-    outputs="The batch result text, or ERROR naming the failing item (nothing written)",
-)
-def _batch_section_edits(path: Path, root: Path, edits, keys: frozenset, parse, apply, render, verb: str) -> str:
-    """Apply a list of section edits across any number of docs: all of them, or none.
+def _section_target(roots, item: dict) -> tuple[str, str, str | None, str] | str:
+    """Name the doc and section an item addresses through its full ``section_id``.
 
-    Every item is parsed, then every touched doc's write lock is taken in
-    sorted lock-path order, each file is read and parsed once, the items are
+    Args:
+        roots: The project's docs roots (:func:`docs_roots_for`).
+        item: The batch item.
+
+    Returns:
+        :func:`parse_section_id`'s ``(project_part, doc_path_slug, sec_raw_id, doc_node_id)``, or ``ERROR: ...``.
+    """
+    sid = item.get("section_id")
+    if not isinstance(sid, str) or not sid:
+        return "ERROR: needs a 'section_id'"
+    return parse_section_id(sid, roots)
+
+
+def _doc_target(default_doc: str | None):
+    """A locator naming the doc of an item through its own ``doc_id``, else *default_doc*.
+
+    Args:
+        default_doc: The call's top-level ``doc_id`` (``None`` or ``""`` when not given).
+
+    Returns:
+        ``locate(roots, item)`` returning ``(project_part, doc_node_id, None, doc_node_id)`` or ``ERROR: ...``.
+    """
+
+    def locate(roots, item: dict) -> tuple[str, str, None, str] | str:
+        del roots
+        doc_id = item.get("doc_id", default_doc) or default_doc
+        if not isinstance(doc_id, str) or "::" not in doc_id:
+            return "ERROR: needs a 'doc_id' (its own, or the call's top-level doc_id)"
+        return doc_id.split("::", 1)[0], doc_id, None, doc_id
+
+    return locate
+
+
+@dataclass(frozen=True)
+class _BatchTool:
+    """What one write tool hands the shared batch engine (:func:`_batch_section_edits`)."""
+
+    #: The tool's batch parameter, used in item error labels (``<param>[i]``).
+    param: str
+    #: The item keys the tool accepts.
+    keys: frozenset
+    #: ``(root, item) -> parsed | "ERROR: ..."``, before any doc is read.
+    parse: Callable
+    #: ``(doc, sec_raw_id, section_id, parsed) -> applied | "ERROR: ..."``, against the in-memory doc.
+    apply: Callable
+    #: ``(section_id, applied) -> str | None``, the item's result line (``None``: no line).
+    render: Callable
+    #: The header's verb (``Updated``, ``Added`` ...).
+    verb: str
+    #: The header's item noun.
+    noun: str = "section(s)"
+    #: What an item is called in shape errors (``edit item must be an object``).
+    item_noun: str = "edit"
+    #: ``(roots, item) -> (project_part, slug, sec_raw_id, doc_node_id) | "ERROR: ..."``.
+    locate: Callable = _section_target
+    #: Report the per-section still-LINKED_STALE notes for the written sections.
+    stale_notes: bool = False
+    #: ``(db_path, rows) -> list[str]``, run once after the saves over ``(item, applied)`` of the saved docs.
+    after_save: Callable | None = None
+    #: ``(applied, n_docs) -> str``, the reply's first line, *n_docs* counting the docs written
+    #: (default ``<verb> <item count> <noun> in <n_docs> doc(s)``).
+    header: Callable | None = None
+    #: ``(applied, n_docs) -> str``, the reply when no item changed any doc (nothing is written),
+    #: *n_docs* counting the docs the items named.
+    unchanged: Callable | None = None
+
+
+@task(
+    purpose="Apply a batch of write-tool items (update_section, patch_section, add_section, delete_section, "
+    "add_link, delete_link) across any number of docs, all or none: parse every item and name its doc, lock every "
+    "touched doc (and every doc a rename re-points) in one sorted acquisition, apply the items in order, validate "
+    "every changed doc's addresses, then save and re-index each changed file once with the tool's extras and run "
+    "its post-save hook once; a call that changed nothing writes nothing",
+    inputs="db path, project root, the caller's items, and the tool's _BatchTool (parser, locator, applier, renderer)",
+    outputs="The batch result text, or ERROR naming the failing item as <param>[i] (nothing written)",
+)
+def _batch_section_edits(path: Path, root: Path, edits, tool: _BatchTool) -> str:
+    """Apply a list of write-tool items across any number of docs: all of them, or none.
+
+    Every item is parsed and its doc named (through its full section id, or
+    a ``doc_id``), then every touched doc's write lock is taken in sorted
+    lock-path order, each file is read and parsed once, the items are
     applied in list order (each checked against the doc as the earlier items
     left it), every doc's ``addresses`` are validated, and only then is each
-    file saved and re-indexed once.  The whole call runs on the operation's
-    one connection; doc nodes are read in one batched query.
+    file saved and re-indexed once -- with the sections the items created or
+    edited as targets, the vanished sections cleaned up and the changed
+    links as link targets.  The tool's post-save hook then runs once, before
+    the locks are released.  An item whose doc is not a DocJSON doc node
+    (a section id given as a ``doc_id``), or that names a file another
+    item's doc already names, is refused.  The whole call runs on the
+    operation's one connection; doc nodes are read in one batched query.
 
     Args:
         path: Path to the axiom-graph DB.
         root: Absolute project root.
         edits: The caller's list of items.
-        keys: The item keys the tool accepts.
-        parse: The tool's item parser (``_parse_update_item`` / ``_parse_patch_item``).
-        apply: The tool's item applier (``_apply_update_item`` / ``_apply_patch_item``).
-        render: ``(section_id, applied) -> str``, the item's result line.
-        verb: The header's verb (``Updated`` / ``Patched``).
+        tool: The tool's parser, locator, applier, renderer and labels.
 
     Returns:
-        ``<verb> N section(s) in M doc(s)``, one line per item, then the per-section still-LINKED_STALE
-        notes and the stripped-footer and raw-edit notes; or ``ERROR: ...``
-        naming the failing item (nothing written).
+        ``<verb> N <noun> in M doc(s)``, one line per item, the post-save
+        hook's lines, then the per-section still-LINKED_STALE notes (when the
+        tool reports them) and the stripped-footer and raw-edit notes; or
+        ``ERROR: ...`` naming the failing item (nothing written).
     """
     if not isinstance(edits, list) or not edits:
-        return "ERROR: 'edits' must be a non-empty list of section edit items"
+        return f"ERROR: '{tool.param}' must be a non-empty list of {tool.item_noun} items"
 
     def _label(idx: int, item, err: str) -> str:
         sid = item.get("section_id") if isinstance(item, dict) else None
-        return f"ERROR: edits[{idx}] ({sid!r}): {err.removeprefix('ERROR: ')} -- nothing was written"
+        return f"ERROR: {tool.param}[{idx}] ({sid!r}): {err.removeprefix('ERROR: ')} -- nothing was written"
 
-    口 = Step(step_num=1, name="Parse every item", purpose="Resolve inputs and section ids before any doc is read")
+    口 = Step(
+        step_num=1,
+        name="Parse every item",
+        purpose="Resolve inputs and name each item's doc (and section) before any doc is read",
+    )
     roots = docs_roots_for(root)
-    parsed_items: list[tuple[dict, tuple[str, str, str, str]]] = []
+    parsed_items: list[tuple[dict, tuple]] = []
     for idx, item in enumerate(edits):
         if not isinstance(item, dict):
-            return _label(idx, item, "edit item must be an object")
-        unknown = set(item) - keys
+            return _label(idx, item, f"{tool.item_noun} item must be an object")
+        unknown = set(item) - tool.keys
         if unknown:
-            return _label(idx, item, f"unknown edit item key(s): {', '.join(sorted(unknown))}")
-        sid = item.get("section_id")
-        if not isinstance(sid, str) or not sid:
-            return _label(idx, item, "needs a 'section_id'")
-        one = parse(root, item)
-        if isinstance(one, str):
-            return _label(idx, item, one)
-        ids = parse_section_id(sid, roots)
+            return _label(idx, item, f"unknown {tool.item_noun} item key(s): {', '.join(sorted(unknown))}")
+        ids = tool.locate(roots, item)
         if isinstance(ids, str):
             return _label(idx, item, ids)
+        one = tool.parse(root, item)
+        if isinstance(one, str):
+            return _label(idx, item, one)
         parsed_items.append((one, ids))
 
     口 = Step(
@@ -3169,13 +3473,20 @@ def _batch_section_edits(path: Path, root: Path, edits, keys: frozenset, parse, 
     with db._connect(path) as conn:
         doc_nodes = db.get_nodes_conn(conn, list(first_item))
     docs: dict[str, _DocEdit] = {}
+    by_file: dict[Path, str] = {}
     for doc_id, idx in first_item.items():
         node = doc_nodes.get(doc_id)
         if node is None:
             return _label(idx, edits[idx], f"doc node not found in index: {doc_id}")
+        if node.subtype != "docjson_doc":
+            return _label(idx, edits[idx], f"'{doc_id}' is a {node.subtype or node.node_type} node, not a DocJSON doc")
         json_file = root / node.location
         if not json_file.exists():
             return _label(idx, edits[idx], f"JSON doc file not found: {json_file}")
+        # One in-memory copy per file: a second would overwrite the first's changes at its save.
+        other = by_file.setdefault(json_file.resolve(), doc_id)
+        if other != doc_id:
+            return _label(idx, edits[idx], f"'{doc_id}' names the same file as '{other}' ({node.location})")
         docs[doc_id] = _DocEdit(doc_id, parsed_items[idx][1][0], {}, json_file)
     order = sorted(docs.values(), key=lambda d: str(d.json_file))
     # A rename rewrites other docs' links to the section: lock them too.
@@ -3187,7 +3498,7 @@ def _batch_section_edits(path: Path, root: Path, edits, keys: frozenset, parse, 
         with lock_docs(root, lock_files):
             for doc in order:
                 doc.pre_text = doc.json_file.read_text(encoding="utf-8", errors="replace")
-                doc.data = json.loads(doc.pre_text)
+                doc.data = doc_content.loads_doc_json(doc.pre_text)
 
             口 = Step(
                 step_num=3,
@@ -3200,19 +3511,23 @@ def _batch_section_edits(path: Path, root: Path, edits, keys: frozenset, parse, 
                 inverse = {cur: orig for orig, cur in doc.renames.items()}
                 if ids[2] in doc.renames and ids[2] not in inverse:
                     return _label(idx, edits[idx], f"section '{ids[2]}' was renamed earlier in this call")
-                result = apply(doc, ids[2], edits[idx]["section_id"], one)
+                result = tool.apply(doc, ids[2], edits[idx].get("section_id"), one)
                 if isinstance(result, str):
                     return _label(idx, edits[idx], result)
                 applied.append(result)
+            changed = [doc for doc in order if doc.changed]
+            if not changed and tool.unchanged is not None:
+                return tool.unchanged(applied, len(docs))
 
             口 = Step(
                 step_num=4,
                 name="Validate addresses for every doc",
-                purpose="The pre-write snapshot and offender check of every doc, before the first file is written",
+                purpose="The pre-write snapshot and offender check of every changed doc, before the first file is "
+                "written",
                 critical="An invalid addresses name in any doc refuses the whole call",
             )
             prepared: dict[str, _PreWrite] = {}
-            for doc in order:
+            for doc in changed:
                 try:
                     prepared[doc.doc_node_id] = _prepare_write(
                         doc.data,
@@ -3228,30 +3543,57 @@ def _batch_section_edits(path: Path, root: Path, edits, keys: frozenset, parse, 
                 except AddressesError as exc:
                     return str(exc)
 
-            口 = Step(step_num=5, name="Save each doc once", purpose="One write and re-index per touched file")
+            口 = Step(
+                step_num=5,
+                name="Save each doc once",
+                purpose="One write and re-index per changed file, carrying its targets, vanished-section cleanup "
+                "and link targets; a doc no item changed is not written",
+            )
             raw_edits: list[str] = []
             failed: list[str] = []
-            for doc in order:
+            failed_docs: set[str] = set()
+            for doc in changed:
                 try:
                     raw_edits += _save_doc_edit(path, root, doc, prepared[doc.doc_node_id])
                 except OSError as exc:
                     failed.append(f"{doc.json_file.name}: {exc}")
+                    failed_docs.add(doc.doc_node_id)
+
+            post_lines: list[str] = []
+            if tool.after_save is not None:
+                口 = Step(
+                    step_num=6,
+                    name="Post-save hook",
+                    purpose="The tool's once-per-call work over the saved docs' items, while their locks are held",
+                )
+                saved = [
+                    (edits[idx], applied[idx])
+                    for idx, (_o, ids) in enumerate(parsed_items)
+                    if ids[3] not in failed_docs
+                ]
+                post_lines = tool.after_save(path, saved)
     except DocLockTimeout as exc:
         logger.warning("batch section edit: %s -- nothing was written", exc)
         return f"ERROR: {exc} -- nothing was written"
 
-    lines = [f"{verb} {len(parsed_items)} section(s) in {len(docs)} doc(s)"]
-    lines += [render(edits[idx]["section_id"], applied[idx]) for idx in range(len(parsed_items))]
-    finals = list(
-        dict.fromkeys(
-            f"{docs[ids[3]].doc_node_id}::{docs[ids[3]].renames.get(ids[2], ids[2])}" for _o, ids in parsed_items
+    if tool.header is not None:
+        lines = [tool.header(applied, len(changed))]
+    else:
+        lines = [f"{tool.verb} {len(parsed_items)} {tool.noun} in {len(changed)} doc(s)"]
+    item_lines = [tool.render(edits[idx].get("section_id"), applied[idx]) for idx in range(len(parsed_items))]
+    lines += [line for line in item_lines if line is not None]
+    lines += post_lines
+    if tool.stale_notes:
+        finals = list(
+            dict.fromkeys(
+                f"{docs[ids[3]].doc_node_id}::{docs[ids[3]].renames.get(ids[2], ids[2])}" for _o, ids in parsed_items
+            )
         )
-    )
-    notes = _still_linked_stale_notes(path, root, finals)
-    lines += [f"  {sid}: {notes[sid]}" for sid in finals if sid in notes]
+        notes = _still_linked_stale_notes(path, root, finals)
+        lines += [f"  {sid}: {notes[sid]}" for sid in finals if sid in notes]
     if failed:
         lines.insert(0, f"ERROR: {len(failed)} doc(s) not written: {'; '.join(failed)}")
-    stripped = sum(int(one["footer_stripped"]) for one, _ids in parsed_items)
+    stripped = sum(int(one.get("footer_stripped", False)) for one, _ids in parsed_items)
     patches = [p for doc in order for p in doc.link_patches]
     return "\n".join(lines) + _strip_note(stripped) + _raw_edit_note(raw_edits) + _unpatched_links_note(patches)
 
@@ -3365,9 +3707,10 @@ def axiom_graph_update_section(
         def _render(sid: str, applied: tuple[list[str], str, str | None]) -> str:
             return f"  {sid}  ({', '.join(applied[0])})  content_hash: {content_hash(applied[2])}"
 
-        return _batch_section_edits(
-            path, root, edits, _UPDATE_ITEM_KEYS, _parse_update_item, _apply_update_item, _render, "Updated"
+        tool = _BatchTool(
+            "edits", _UPDATE_ITEM_KEYS, _parse_update_item, _apply_update_item, _render, "Updated", stale_notes=True
         )
+        return _batch_section_edits(path, root, edits, tool)
 
     one = _parse_update_item(
         root,
@@ -3533,9 +3876,10 @@ def axiom_graph_patch_section(
                 f"  length: {len(new_content)} chars, {new_content.count(chr(10)) + 1} lines"
             )
 
-        return _batch_section_edits(
-            path, root, edits, _PATCH_ITEM_KEYS, _parse_patch_item, _apply_patch_item, _render, "Patched"
+        tool = _BatchTool(
+            "edits", _PATCH_ITEM_KEYS, _parse_patch_item, _apply_patch_item, _render, "Patched", stale_notes=True
         )
+        return _batch_section_edits(path, root, edits, tool)
 
     one = _parse_patch_item(
         root,
@@ -3583,7 +3927,7 @@ def axiom_graph_patch_section(
 @_locks_doc
 def axiom_graph_add_section(
     project_root: str,
-    doc_id: str,
+    doc_id: str = "",
     section_id: str = "",
     heading: str = "",
     content: str | None = None,
@@ -3598,14 +3942,17 @@ def axiom_graph_add_section(
     sibling).  When ``parent_id`` is given, the section is added as a child
     of that parent section instead of at the top level.
 
-    **Batch mode** (``sections=[...]``) adds several sections in one call:
-    every item is checked against the doc as the earlier items left it (so
-    an item may nest under, or sit after, a section added earlier in the
-    same list), and then the doc is written and re-indexed once.  If any
-    item is invalid the call returns an error naming it and writes nothing.
-    A new section whose dot-path another section already spells (a ``b``
-    nested under ``a`` beside a flat ``a.b``) is refused the same way; a
-    collision already in the file does not block an insertion that adds none.
+    **Batch mode** (``sections=[...]``) adds several sections, across any
+    number of docs, in one call: an item names its doc with its own
+    ``doc_id``, or takes the top-level ``doc_id``.  Every item is checked
+    against its doc as the earlier items left it (so an item may nest under,
+    or sit after, a section added earlier in the same list), and then each
+    touched doc is written and re-indexed once.  If any item is invalid
+    (unknown doc or parent, malformed item, an id its siblings already use)
+    the call returns an error naming it and writes nothing.  A new section
+    whose dot-path another section already spells (a ``b`` nested under
+    ``a`` beside a flat ``a.b``) is refused the same way; a collision
+    already in the file does not block an insertion that adds none.
 
     The writer verifies what it creates: every new section comes out
     VERIFIED.  A pasted ``read_doc`` linked-nodes footer in the content is
@@ -3614,6 +3961,8 @@ def axiom_graph_add_section(
     Args:
         project_root: Absolute path to the indexed project.
         doc_id: Full doc node ID, e.g. ``myproject::docs/architecture``.
+            Required for a single section; in batch mode, the doc of every
+            item that names none.
         section_id: Short slug for the new section (e.g. ``"new-section"``).
             Must be slug-safe (lowercase alphanumeric plus hyphens, no dots).
         heading: Heading text for the new section.
@@ -3624,38 +3973,49 @@ def axiom_graph_add_section(
             section is appended at the end.
         sections: Batch mode -- a list of items, each an object with the
             single-call keys ``section_id``, ``heading`` and optional
-            ``content`` / ``content_file``, ``parent_id``, ``after``.  When
-            given, leave the single-section parameters unset.
+            ``content`` / ``content_file``, ``parent_id``, ``after``, plus an
+            optional ``doc_id`` naming the item's doc.  When given, leave the
+            single-section parameters unset.
         content_file: Optional path to a UTF-8 file whose text becomes the
             content (instead of ``content``; not both).  Must resolve under
             the project root or the system temp directory; a byte-order mark
             is dropped.
 
     Returns:
-        ``Added section '<id>' to <doc>`` (or ``Added N section(s) to <doc>``
-        in batch mode) followed by one ``<dot-path>  content_hash: <sha256>``
-        line per new section, or an ``ERROR: ...`` string.
+        ``Added section '<id>' to <doc>`` followed by a ``<dot-path>
+        content_hash: <sha256>`` line, or an ``ERROR: ...`` string.  In batch
+        mode, ``Added N section(s) in M doc(s)`` then one ``<section id>
+        content_hash: <sha256>`` line per new section; an error names the
+        failing item as ``sections[i]``.
     """
     path = require_db(project_root)
     root = Path(project_root).resolve()
 
+    if sections is None and not doc_id:
+        return "ERROR: doc_id is required (the doc to add the section to), or pass 'sections' for a batch"
     if sections is not None:
-        if not isinstance(sections, list) or not sections:
-            return "ERROR: 'sections' must be a non-empty list of section items"
         if section_id or heading or any(v is not None for v in (content, parent_id, after, content_file)):
             return "ERROR: pass either 'sections' (batch) or the single-section parameters, not both"
-        items = sections
-    else:
-        items = [
-            {
-                "section_id": section_id,
-                "heading": heading,
-                "content": content,
-                "parent_id": parent_id,
-                "after": after,
-                "content_file": content_file,
-            }
-        ]
+        tool = _BatchTool(
+            "sections",
+            _ADD_ITEM_KEYS,
+            _parse_add_item,
+            _apply_add_item,
+            lambda _sid, applied: f"  {applied[0]}  content_hash: {content_hash(applied[1])}",
+            "Added",
+            item_noun="section",
+            locate=_doc_target(doc_id),
+        )
+        return _batch_section_edits(path, root, sections, tool)
+
+    item = {
+        "section_id": section_id,
+        "heading": heading,
+        "content": content,
+        "parent_id": parent_id,
+        "after": after,
+        "content_file": content_file,
+    }
 
     # Load doc JSON using shared helper
     loaded = load_doc_json(path, root, doc_id)
@@ -3663,21 +4023,13 @@ def axiom_graph_add_section(
         return loaded
     data, json_file, doc_node = loaded
 
-    # Apply every item to the in-memory doc first; any invalid item aborts
-    # the whole call before anything touches disk.
-    added: list[tuple[str, str | None]] = []
-    stripped = 0
+    # Apply the item to the in-memory doc first; an invalid item aborts the
+    # call before anything touches disk.
     collisions_before = _dot_path_counts(data.get("sections") or [])
-    for idx, item in enumerate(items):
-        err = _insert_section(root, data.setdefault("sections", []), item)
-        if isinstance(err, str):
-            if sections is None:
-                return err
-            label = item.get("section_id") if isinstance(item, dict) else None
-            return f"ERROR: sections[{idx}] ({label!r}): {err.removeprefix('ERROR: ')} -- nothing was written"
-        dot_path, stored, was_stripped = err
-        added.append((dot_path, stored))
-        stripped += was_stripped
+    inserted = _insert_section(root, data.setdefault("sections", []), item)
+    if isinstance(inserted, str):
+        return inserted
+    dot_path, stored, stripped = inserted
 
     # A new section must not take a dot-path another section already spells
     # (a nested ``a`` > ``b`` beside a flat ``a.b``).
@@ -3685,19 +4037,64 @@ def axiom_graph_add_section(
     if collision_err:
         return collision_err
 
-    # Save and re-index ONCE for every item
     project_id = doc_id.split("::")[0]
-    raw_edits = save_and_reindex(
-        data, json_file, path, root, project_id, doc_node_id=doc_id, targets={dot for dot, _ in added}
-    )
+    raw_edits = save_and_reindex(data, json_file, path, root, project_id, doc_node_id=doc_id, targets={dot_path})
 
-    if sections is None:
-        lines = [f"Added section '{section_id}' to {doc_id}"]
-    else:
-        lines = [f"Added {len(added)} section(s) to {doc_id}"]
-    for dot_path, stored in added:
-        lines.append(f"  {dot_path}  content_hash: {content_hash(stored)}")
-    return "\n".join(lines) + _strip_note(stripped) + _raw_edit_note(raw_edits)
+    lines = [f"Added section '{section_id}' to {doc_id}", f"  {dot_path}  content_hash: {content_hash(stored)}"]
+    return "\n".join(lines) + _strip_note(int(stripped)) + _raw_edit_note(raw_edits)
+
+
+_ADD_ITEM_KEYS = frozenset({"doc_id", "section_id", "heading", "content", "content_file", "parent_id", "after"})
+
+
+def _parse_add_item(root: Path, item: dict) -> dict | str:
+    """Resolve an ``add_section`` item's content before any doc is loaded.
+
+    Args:
+        root: Absolute project root (for ``content_file``).
+        item: The batch item.
+
+    Returns:
+        ``{"item": <the item without doc_id, content resolved>, "root": root,
+        "footer_stripped": bool}``, or ``ERROR: ...``.
+    """
+    try:
+        content = _resolve_text_input(root, item.get("content"), item.get("content_file"), "content", "content_file")
+    except WriteInputError as exc:
+        return f"ERROR: {exc}"
+    content, footer_stripped = strip_linked_nodes_footer(content)
+    rest = {k: v for k, v in item.items() if k not in ("doc_id", "content_file")}
+    return {"item": {**rest, "content": content}, "root": root, "footer_stripped": footer_stripped}
+
+
+def _apply_add_item(doc: _DocEdit, sec_raw_id: None, section_id: str, one: dict) -> str | tuple[str, str | None]:
+    """Insert one parsed ``add_section`` item into its in-memory doc.
+
+    The new section must not give a dot-path to more sections than the doc
+    had before the call (:func:`_dot_path_collision_error`).
+
+    Args:
+        doc: The doc being edited (mutated in place on success).
+        sec_raw_id: Unused (an add names no existing section).
+        section_id: The item's new slug (unused; kept for the applier signature).
+        one: A :func:`_parse_add_item` result.
+
+    Returns:
+        ``(full section id, stored content)``, or ``ERROR: ...``.
+    """
+    del sec_raw_id, section_id
+    sections = doc.data.setdefault("sections", [])
+    if doc.collisions_before is None:
+        doc.collisions_before = _dot_path_counts(sections)
+    inserted = _insert_section(one["root"], sections, one["item"])
+    if isinstance(inserted, str):
+        return inserted
+    dot_path, stored, _stripped = inserted
+    collision_err = _dot_path_collision_error(sections, doc.collisions_before)
+    if collision_err:
+        return collision_err
+    doc.target(dot_path, [])
+    return f"{doc.doc_node_id}::{dot_path}", stored
 
 
 def _insert_section(root: Path, sections: list[dict], item: dict) -> str | tuple[str, str | None, bool]:
@@ -3784,21 +4181,50 @@ def _insert_section(root: Path, sections: list[dict], item: dict) -> str | tuple
 
 
 @_locks_doc
-def axiom_graph_delete_section(project_root: str, section_id: str) -> str:
+def axiom_graph_delete_section(project_root: str, section_id: str = "", section_ids: list[str] | None = None) -> str:
     """Delete a section (and all nested children) from a DocJSON document.
 
     This is a destructive operation. The section is removed from the JSON
     file on disk, and all corresponding DB rows (nodes, edges, doc_sections)
     are cleaned up.
 
+    **Batch mode** (``section_ids=[...]``) deletes sections of any number of
+    docs in one call: every id is checked against its doc as the earlier
+    items left it, and then each touched doc is written and re-indexed once.
+    An unknown doc or section -- including one an earlier item already
+    deleted, or nested under one -- makes the call return an error naming
+    the item (``section_ids[i]``), and nothing is written.
+
     Args:
         project_root: Absolute path to the indexed project.
         section_id: Full qualified section ID, e.g.
             ``myproject::docs/architecture::database-layer`` or
             ``myproject::docs/architecture::database-layer.tables``.
+        section_ids: Batch mode -- a list of full section ids, from any
+            docs.  When given, leave ``section_id`` unset.
+
+    Returns:
+        ``Deleted section '<dot-path>' from <doc>``, or in batch mode
+        ``Deleted N section(s) in M doc(s)`` then one line per deleted
+        section id; or an ``ERROR: ...`` string.
     """
     path = require_db(project_root)
     root = Path(project_root).resolve()
+
+    if section_ids is not None:
+        if section_id:
+            return "ERROR: pass either 'section_ids' (batch) or 'section_id', not both"
+        items = [{"section_id": sid} for sid in section_ids] if isinstance(section_ids, list) else section_ids
+        tool = _BatchTool(
+            "section_ids",
+            frozenset({"section_id"}),
+            lambda _root, _item: {},
+            _apply_delete_item,
+            lambda sid, _applied: f"  {sid}",
+            "Deleted",
+            item_noun="section id",
+        )
+        return _batch_section_edits(path, root, items, tool)
 
     # Parse section_id using shared helper
     parsed = parse_section_id(section_id, docs_roots_for(root))
@@ -3835,6 +4261,34 @@ def axiom_graph_delete_section(project_root: str, section_id: str) -> str:
     return f"Deleted section '{sec_raw_id}' from {doc_node_id}" + _raw_edit_note(raw_edits)
 
 
+def _apply_delete_item(doc: _DocEdit, sec_raw_id: str, section_id: str, one: dict) -> str | tuple[str]:
+    """Remove one section (and its children) from its in-memory doc.
+
+    Args:
+        doc: The doc being edited (mutated in place on success).
+        sec_raw_id: The section's dot-path.
+        section_id: The item's full section id (unused; kept for the applier signature).
+        one: The parsed item (empty).
+
+    Returns:
+        The removed dot-path wrapped in a 1-tuple, or ``ERROR: ...`` -- also
+        for a section an earlier item of the call already deleted.
+    """
+    del section_id, one
+    sections: list[dict] = doc.data.get("sections", [])
+    chain = _locate_section(sections, sec_raw_id, f"ERROR: section '{sec_raw_id}' not found in {doc.json_file.name}")
+    if isinstance(chain, str):
+        gone = next((d for d in doc.deleted if sec_raw_id == d or sec_raw_id.startswith(f"{d}.")), None)
+        if gone is not None and not chain.startswith("ERROR: section id"):
+            under = f" (with '{gone}')" if gone != sec_raw_id else ""
+            return f"ERROR: section '{sec_raw_id}' was deleted earlier in this call{under}"
+        return chain
+    siblings: list[dict] = chain[-2]["sections"] if len(chain) > 1 else sections
+    siblings.pop(next(i for i, s in enumerate(siblings) if s is chain[-1]))
+    doc.deleted.append(sec_raw_id)
+    return (sec_raw_id,)
+
+
 @_locks_doc
 def axiom_graph_add_link(
     project_root: str,
@@ -3850,11 +4304,13 @@ def axiom_graph_add_link(
     in a single pass with one re-index — much faster than calling this tool
     N times.
 
-    **Cross-section batch** (``links=[{section_id, node_id}, ...]``) links
-    several sections of **one** doc in one call: every item is checked
-    first, then the doc is written and re-indexed once.  Items naming
-    sections of different docs, or a section that does not exist, make the
-    call an error and nothing is written.  A target node missing from the
+    **Batch mode** (``links=[{section_id, node_id}, ...]``) links sections
+    of any number of docs in one call: every item is checked against its doc
+    as the earlier items left it, and then each doc that gained a link is
+    written and re-indexed once.  An unknown doc or section, or a malformed
+    item, makes the call return an error naming the item (``links[i]``),
+    and nothing is written.  A link that already exists is skipped; a call
+    whose links all exist writes nothing.  A target node missing from the
     index is a warning, not an error.
 
     Adding a link does not verify the section; verify it with
@@ -3872,79 +4328,59 @@ def axiom_graph_add_link(
         node_id: The code node ID to link to (single-link mode).
         node_ids: List of code node IDs to link to (batch mode).
             When provided, ``node_id`` is ignored.
-        links: Cross-section batch -- a list of ``{"section_id": ...,
-            "node_id": ...}`` items, all in one doc.  When given, leave
-            ``section_id`` / ``node_id`` / ``node_ids`` unset.
+        links: Batch mode -- a list of ``{"section_id": ..., "node_id": ...}``
+            items, from any docs.  When given, leave ``section_id`` /
+            ``node_id`` / ``node_ids`` unset.
+
+    Returns:
+        ``Added N link(s) to <section>`` (single section) or, in batch mode,
+        ``Added N link(s) in M doc(s)`` then one ``<section id> -> <node id>``
+        line per new link; then ``Skipped N duplicate(s)`` and the
+        missing-target warnings.  ``All N link(s) already exist on ...`` when
+        nothing was added; or ``ERROR: ...``.
     """
     path = require_db(project_root)
     root = Path(project_root).resolve()
 
-    # Resolve (section_id, node_id) pairs
-    pairs: list[tuple[str, str]] = []
     if links is not None:
         if section_id or node_id or node_ids:
-            return "ERROR: pass either 'links' (cross-section batch) or section_id with node_id/node_ids, not both"
-        if not isinstance(links, list) or not links:
-            return "ERROR: 'links' must be a non-empty list of {section_id, node_id} items"
-        for idx, item in enumerate(links):
-            sid = item.get("section_id") if isinstance(item, dict) else None
-            nid = item.get("node_id") if isinstance(item, dict) else None
-            if not (isinstance(sid, str) and sid.strip() and isinstance(nid, str) and nid.strip()):
-                return f"ERROR: links[{idx}] needs non-empty 'section_id' and 'node_id' -- nothing was written"
-            pairs.append((sid.strip(), nid.strip()))
-    else:
-        targets: list[str] = []
-        if node_ids:
-            targets = [nid.strip() for nid in node_ids if nid.strip()]
-        elif node_id:
-            targets = [node_id.strip()]
-        if not targets:
-            return "ERROR: provide node_id or non-empty node_ids"
-        if not section_id:
-            return "ERROR: provide section_id"
-        pairs = [(section_id, nid) for nid in targets]
+            return "ERROR: pass either 'links' (batch) or section_id with node_id/node_ids, not both"
+        return _batch_section_edits(path, root, links, _ADD_LINK_TOOL)
 
-    # Every item must name a section of one doc
-    roots = docs_roots_for(root)
-    parsed_by_sid: dict[str, tuple[str, str, str, str]] = {}
-    for sid, _nid in pairs:
-        if sid in parsed_by_sid:
-            continue
-        parsed = parse_section_id(sid, roots)
-        if isinstance(parsed, str):
-            return parsed
-        parsed_by_sid[sid] = parsed
-    doc_ids_named = {p[3] for p in parsed_by_sid.values()}
-    if len(doc_ids_named) > 1:
-        return (
-            f"ERROR: links span {len(doc_ids_named)} docs ({', '.join(sorted(doc_ids_named))}); one call links "
-            f"sections of one doc -- nothing was written"
-        )
-    project_part, _slug, _sec, doc_node_id = next(iter(parsed_by_sid.values()))
+    targets: list[str] = []
+    if node_ids:
+        targets = [nid.strip() for nid in node_ids if nid.strip()]
+    elif node_id:
+        targets = [node_id.strip()]
+    if not targets:
+        return "ERROR: provide node_id or non-empty node_ids"
+    if not section_id:
+        return "ERROR: provide section_id"
+
+    parsed = parse_section_id(section_id, docs_roots_for(root))
+    if isinstance(parsed, str):
+        return parsed
+    project_part, _slug, sec_raw_id, doc_node_id = parsed
 
     # Load doc JSON using shared helper
     loaded = load_doc_json(path, root, doc_node_id)
     if isinstance(loaded, str):
         return loaded
-    data, json_file, doc_node = loaded
+    data, json_file, _doc_node = loaded
 
-    sections: list[dict] = data.get("sections", [])
-
-    # Resolve every section before mutating anything
-    targets_by_sid: dict[str, dict] = {}
-    for sid, parsed in parsed_by_sid.items():
-        chain = _locate_section(sections, parsed[2], f"ERROR: section '{parsed[2]}' not found in {json_file.name}")
-        if isinstance(chain, str):
-            return chain
-        targets_by_sid[sid] = chain[-1]
+    chain = _locate_section(
+        data.get("sections", []), sec_raw_id, f"ERROR: section '{sec_raw_id}' not found in {json_file.name}"
+    )
+    if isinstance(chain, str):
+        return chain
+    target = chain[-1]
 
     # Append links, skipping duplicates
     added: list[tuple[str, str]] = []
     skipped: list[str] = []
-    for sid, nid in pairs:
-        target = targets_by_sid[sid]
+    for nid in targets:
         try:
-            sec_links = json_doc_scanner.normalize_links(target.get("links"), f"section {sid!r}")
+            sec_links = json_doc_scanner.normalize_links(target.get("links"), f"section {section_id!r}")
         except json_doc_scanner.MalformedLinkError as exc:
             return f"ERROR: {exc}; nothing was written"
         target["links"] = sec_links
@@ -3952,63 +4388,221 @@ def axiom_graph_add_link(
             skipped.append(nid)
         else:
             sec_links.append({"node_id": nid})
-            added.append((sid, nid))
+            added.append((section_id, nid))
 
     if not added:
-        where = section_id or f"{len(targets_by_sid)} section(s) of {doc_node_id}"
-        return f"All {len(skipped)} link(s) already exist on {where}"
+        return f"All {len(skipped)} link(s) already exist on {section_id}"
 
     # Save and re-index ONCE for all links
     raw_edits = save_and_reindex(
-        data,
-        json_file,
-        path,
-        root,
-        project_part,
-        doc_node_id=doc_node_id,
-        link_targets={p[2] for p in parsed_by_sid.values()},
+        data, json_file, path, root, project_part, doc_node_id=doc_node_id, link_targets={sec_raw_id}
     )
+    warnings = _record_links_added(path, added)
 
-    # Record LINK_ADDED history for each new link
-    for sid, nid in added:
-        db.insert_history_row(
-            path,
-            node_id=sid,
-            change_type="LINK_ADDED",
-            meta=json.dumps(
-                {
-                    "edge_type": "documents",
-                    "source": sid,
-                    "target": nid,
-                    "actor": "agent",
-                }
-            ),
-            preserved=False,
-        )
-
-    # Warn about targets not in index
-    warnings: list[str] = []
-    for _sid, nid in added:
-        if db.get_node(path, nid) is None:
-            warnings.append(f"  WARN: node_id not found in index: {nid}")
-
-    if links is None:
-        lines = [f"Added {len(added)} link(s) to {section_id}"]
-    else:
-        n_secs = len({sid for sid, _ in added})
-        lines = [f"Added {len(added)} link(s) across {n_secs} section(s) of {doc_node_id}"]
+    lines = [f"Added {len(added)} link(s) to {section_id}"]
     if skipped:
         lines.append(f"  Skipped {len(skipped)} duplicate(s)")
     lines.extend(warnings)
     return "\n".join(lines) + _raw_edit_note(raw_edits)
 
 
+def _record_links_added(path: Path, added: list[tuple[str, str]]) -> list[str]:
+    """Record a ``LINK_ADDED`` history row per new link and warn about targets missing from the index.
+
+    One batched history insert and one batched node read for all the links,
+    on the operation's connection.
+
+    Args:
+        path: Path to the axiom-graph DB.
+        added: ``(section id, node id)`` per new link, in reply order.
+
+    Returns:
+        One ``  WARN: node_id not found in index: <id>`` line per new link
+        whose target is not indexed.
+    """
+    if not added:
+        return []
+    rows = [
+        (
+            sid,
+            "LINK_ADDED",
+            json.dumps({"edge_type": "documents", "source": sid, "target": nid, "actor": "agent"}),
+        )
+        for sid, nid in added
+    ]
+    with db._connect(path) as conn:
+        db.insert_history_rows_conn(conn, rows)
+        found = db.get_nodes_conn(conn, [nid for _sid, nid in added])
+    return [f"  WARN: node_id not found in index: {nid}" for _sid, nid in added if nid not in found]
+
+
+_LINK_ITEM_KEYS = frozenset({"section_id", "node_id"})
+
+
+def _parse_link_item(root: Path, item: dict) -> dict | str:
+    """Check a ``links`` item's ``node_id`` before any doc is read.
+
+    Args:
+        root: Absolute project root (unused; kept for the parser signature).
+        item: The batch item (its ``section_id`` is checked by the locator).
+
+    Returns:
+        ``{"node_id": <stripped id>, "section_id": <stripped id>}``, or ``ERROR: ...``.
+    """
+    del root
+    nid = item.get("node_id")
+    if not (isinstance(nid, str) and nid.strip()):
+        return "ERROR: needs a non-empty 'node_id'"
+    return {"node_id": nid.strip(), "section_id": item["section_id"].strip()}
+
+
+def _link_section_target(roots, item: dict) -> tuple[str, str, str | None, str] | str:
+    """:func:`_section_target` for a ``links`` item, its ``section_id`` stripped of surrounding whitespace."""
+    sid = item.get("section_id")
+    if isinstance(sid, str):
+        item = {**item, "section_id": sid.strip()}
+    return _section_target(roots, item)
+
+
+def _section_links(doc: _DocEdit, sec_raw_id: str, section_id: str) -> tuple[dict, list[dict]] | str:
+    """Locate a link item's section and read its normalised ``links``.
+
+    Args:
+        doc: The doc being edited.
+        sec_raw_id: The section's dot-path.
+        section_id: The item's full section id (for error text).
+
+    Returns:
+        ``(section dict, its links)``, or ``ERROR: ...`` for an unknown
+        section or a malformed existing link entry.
+    """
+    chain = _locate_section(
+        doc.data.get("sections", []), sec_raw_id, f"ERROR: section '{sec_raw_id}' not found in {doc.json_file.name}"
+    )
+    if isinstance(chain, str):
+        return chain
+    try:
+        sec_links = json_doc_scanner.normalize_links(chain[-1].get("links"), f"section {section_id!r}")
+    except json_doc_scanner.MalformedLinkError as exc:
+        return f"ERROR: {exc}"
+    return chain[-1], sec_links
+
+
+def _apply_link_add(doc: _DocEdit, sec_raw_id: str, section_id: str, one: dict) -> str | tuple[bool, str, str]:
+    """Add one link to its in-memory section, unless the section already has it.
+
+    Args:
+        doc: The doc being edited (mutated in place when the link is new).
+        sec_raw_id: The section's dot-path.
+        section_id: The item's section id as given (the stripped one in *one* is used).
+        one: A :func:`_parse_link_item` result.
+
+    Returns:
+        ``(added, section_id, node_id)`` -- ``added`` is ``False`` for a
+        duplicate -- or ``ERROR: ...``.
+    """
+    section_id = one["section_id"]
+    found = _section_links(doc, sec_raw_id, section_id)
+    if isinstance(found, str):
+        return found
+    target, sec_links = found
+    nid = one["node_id"]
+    if any(lk.get("node_id") == nid for lk in sec_links):
+        return False, section_id, nid
+    target["links"] = [*sec_links, {"node_id": nid}]
+    doc.link_targets.add(sec_raw_id)
+    return True, section_id, nid
+
+
+def _apply_link_delete(doc: _DocEdit, sec_raw_id: str, section_id: str, one: dict) -> str | tuple[bool, str, str]:
+    """Remove one link from its in-memory section, when the section has it.
+
+    Args:
+        doc: The doc being edited (mutated in place when the link is there).
+        sec_raw_id: The section's dot-path.
+        section_id: The item's section id as given (the stripped one in *one* is used).
+        one: A :func:`_parse_link_item` result.
+
+    Returns:
+        ``(removed, section_id, node_id)`` -- ``removed`` is ``False`` when
+        the section has no such link -- or ``ERROR: ...``.
+    """
+    section_id = one["section_id"]
+    found = _section_links(doc, sec_raw_id, section_id)
+    if isinstance(found, str):
+        return found
+    target, sec_links = found
+    nid = one["node_id"]
+    if not any(lk.get("node_id") == nid for lk in sec_links):
+        return False, section_id, nid
+    target["links"] = [lk for lk in sec_links if lk.get("node_id") != nid]
+    doc.link_targets.add(sec_raw_id)
+    return True, section_id, nid
+
+
+def _link_item_line(_sid: str, applied: tuple[bool, str, str]) -> str | None:
+    """A batch link item's result line: ``<section id> -> <node id>`` when it changed its section."""
+    changed, sid, nid = applied
+    return f"  {sid} -> {nid}" if changed else None
+
+
+def _where_links(applied: list[tuple[bool, str, str]], n_docs: int) -> str:
+    """``K section(s) in M doc(s)``: what a batch link call's items named."""
+    return f"{len({sid for _c, sid, _n in applied})} section(s) in {n_docs} doc(s)"
+
+
+def _after_links_added(path: Path, rows: list) -> list[str]:
+    """add_link's post-save lines: the duplicate count, then the batched history rows' missing-target warnings."""
+    added = [(sid, nid) for _item, (changed, sid, nid) in rows if changed]
+    skipped = sum(1 for _item, (changed, _sid, _nid) in rows if not changed)
+    lines = [f"  Skipped {skipped} duplicate(s)"] if skipped else []
+    return lines + _record_links_added(path, added)
+
+
+def _after_links_removed(path: Path, rows: list) -> list[str]:
+    """delete_link's post-save line naming the items whose link was not there."""
+    del path
+    missing = [f"{sid} -> {nid}" for _item, (changed, sid, nid) in rows if not changed]
+    return [f"  Not found: {', '.join(missing)}"] if missing else []
+
+
+_ADD_LINK_TOOL = _BatchTool(
+    "links",
+    _LINK_ITEM_KEYS,
+    _parse_link_item,
+    _apply_link_add,
+    _link_item_line,
+    "Added",
+    noun="link(s)",
+    item_noun="link",
+    locate=_link_section_target,
+    after_save=_after_links_added,
+    header=lambda applied, n: f"Added {sum(1 for a in applied if a[0])} link(s) in {n} doc(s)",
+    unchanged=lambda applied, n: f"All {len(applied)} link(s) already exist on {_where_links(applied, n)}",
+)
+_DELETE_LINK_TOOL = _BatchTool(
+    "links",
+    _LINK_ITEM_KEYS,
+    _parse_link_item,
+    _apply_link_delete,
+    _link_item_line,
+    "Removed",
+    noun="link(s)",
+    item_noun="link",
+    locate=_link_section_target,
+    after_save=_after_links_removed,
+    header=lambda applied, n: f"Removed {sum(1 for a in applied if a[0])} link(s) in {n} doc(s)",
+    unchanged=lambda applied, n: f"No matching links found on {_where_links(applied, n)}",
+)
+
+
 @_locks_doc
 def axiom_graph_delete_link(
     project_root: str,
-    section_id: str,
+    section_id: str = "",
     node_id: str = "",
     node_ids: list[str] | None = None,
+    links: list[dict] | None = None,
 ) -> str:
     """Remove link(s) from a doc section to code node(s).
 
@@ -4018,6 +4612,15 @@ def axiom_graph_delete_link(
     re-index.  A section whose ``links`` holds an entry without a usable
     node id is refused, as in ``axiom_graph_add_link``.
 
+    **Batch mode** (``links=[{section_id, node_id}, ...]``, the shape
+    ``axiom_graph_delete_doc`` prints for the links it leaves dangling)
+    removes links from sections of any number of docs in one call: every
+    item is checked against its doc as the earlier items left it, and then
+    each doc that lost a link is written and re-indexed once.  An unknown
+    doc or section, or a malformed item, makes the call return an error
+    naming the item (``links[i]``), and nothing is written.  An item whose
+    link is not there is reported as not found.
+
     Args:
         project_root: Absolute path to the indexed project.
         section_id: Full qualified section ID, e.g.
@@ -4025,7 +4628,22 @@ def axiom_graph_delete_link(
         node_id: The code node ID to unlink (single-link mode).
         node_ids: List of code node IDs to unlink (batch mode).
             When provided, ``node_id`` is ignored.
+        links: Batch mode -- a list of ``{"section_id": ..., "node_id": ...}``
+            items, from any docs.  When given, leave ``section_id`` /
+            ``node_id`` / ``node_ids`` unset.
+
+    Returns:
+        ``Removed N link(s) from <section>`` (single section) or, in batch
+        mode, ``Removed N link(s) in M doc(s)`` then one ``<section id> ->
+        <node id>`` line per removed link; then a ``Not found: ...`` line.
+        ``No matching links found on ...`` when nothing was removed; or
+        ``ERROR: ...``.
     """
+    if links is not None:
+        if section_id or node_id or node_ids:
+            return "ERROR: pass either 'links' (batch) or section_id with node_id/node_ids, not both"
+        return _batch_section_edits(require_db(project_root), Path(project_root).resolve(), links, _DELETE_LINK_TOOL)
+
     # Resolve targets
     targets: list[str] = []
     if node_ids:
@@ -4090,6 +4708,12 @@ def axiom_graph_delete_doc(project_root: str, doc_id: str) -> str:
     This is a destructive operation. The JSON file is deleted from disk, and
     all DB rows (nodes, edges, sections, tags, FTS, history) are removed.
 
+    Links into the doc from other docs are kept, and their source sections
+    show BROKEN_LINK until the link is removed.  The reply lists them, one
+    ``source -> target`` line each, and ends with the
+    ``delete_link(links=[...])`` call that removes them all.  To see them
+    before deleting, call ``graph(node_id=<doc id>, direction="in")``.
+
     Args:
         project_root: Absolute path to the indexed project.
         doc_id: Full doc node ID, e.g. ``myproject::docs/architecture``.
@@ -4101,13 +4725,31 @@ def axiom_graph_delete_doc(project_root: str, doc_id: str) -> str:
     if doc_node is None:
         return f"ERROR: doc node not found in index: {doc_id}"
     json_file = root / doc_node.location
-    if json_file.exists():
-        json_file.unlink()
 
     with db._connect(path) as conn:
+        # Read the links that will dangle before the rows go (the doc lock is held).
+        inbound = [e for e in db.doc_edges(conn, doc_id, direction="in").edges if e.edge_type == "documents"]
+        if json_file.exists():
+            json_file.unlink()
         db.delete_doc_by_id(conn, doc_id)
 
-    return f"Deleted doc '{doc_id}' and file {doc_node.location}"
+    logger.info(
+        "delete_doc: deleted %s (%s); %d inbound link(s) left dangling", doc_id, doc_node.location, len(inbound)
+    )
+    reply = f"Deleted doc '{doc_id}' and file {doc_node.location}"
+    return reply + _dangling_links_note(inbound)
+
+
+def _dangling_links_note(edges: list) -> str:
+    """The lines delete_doc adds for the links it left dangling, or ``""`` when there are none."""
+    if not edges:
+        return ""
+    noun = "link now dangles" if len(edges) == 1 else "links now dangle"
+    lines = [f"{len(edges)} inbound {noun}; the source sections show BROKEN_LINK until the links are removed:"]
+    lines += [f"  {e.from_id} -> {e.to_id}" for e in edges]
+    links = json.dumps([{"section_id": e.from_id, "node_id": e.to_id} for e in edges])
+    lines.append(f"Remove them with: delete_link(links={links})")
+    return "\n" + "\n".join(lines)
 
 
 @_locks_doc
@@ -4120,7 +4762,8 @@ def axiom_graph_update_doc_meta(
     """Update a document's title or tags without rewriting the entire document.
 
     Patches the top-level fields in the JSON file and re-indexes. Sections
-    and their content are untouched.
+    and their content are untouched.  When the doc already has the given
+    title and tags, nothing is written and the reply says ``No change``.
 
     Args:
         project_root: Absolute path to the indexed project.
@@ -4142,6 +4785,13 @@ def axiom_graph_update_doc_meta(
     if isinstance(loaded, str):
         return loaded
     data, json_file, doc_node = loaded
+
+    # A call that sets what the doc already has writes nothing: the file, its
+    # mtime and the index stay as they are.
+    same_title = title is None or data.get("title") == title
+    same_tags = tags is None or list(data.get("tags") or []) == list(tags)
+    if same_title and same_tags:
+        return f"No change for doc: {doc_id} (title and tags already match)"
 
     changes: list[str] = []
     if title is not None:
@@ -4175,7 +4825,11 @@ def axiom_graph_accept_doc_edits(
     verification, op ``accept_raw_docjson_edit``): own status VERIFIED; link
     status unchanged, so a LINKED_STALE section stays LINKED_STALE until it is
     reconciled (``addresses=``, ``mark_clean`` or ``reverify``).  The section's content and hashes
-    are unchanged.  The other fix is to re-apply the change with
+    are unchanged.  Each doc with an accepted section is saved whole in
+    canonical form (line-based content, LF, one trailing newline; see
+    :func:`canonical_doc_bytes`), so a hand edit in any layout lands as the
+    tools write it and the next tool write diffs only what it changes.  The
+    other fix is to re-apply the change with
     ``update_section`` / ``patch_section`` / ``add_section``.
 
     Args:
@@ -4251,7 +4905,7 @@ def axiom_graph_accept_doc_edits(
             for doc_node_id, sids in by_doc.items():
                 json_file = root / doc_nodes[doc_node_id].location
                 try:
-                    data = json.loads(json_file.read_text(encoding="utf-8"))
+                    data = doc_content.read_doc_json(json_file)
                 except (OSError, ValueError) as exc:
                     errors.append(f"ERROR: cannot read {json_file.name}: {exc}")
                     continue
@@ -4306,6 +4960,198 @@ def _accept_refused(errors: list[str]) -> str:
     lines = [f"ERROR: {len(errors)} problem(s) block this accept -- nothing was written"]
     lines += [f"  {e.removeprefix('ERROR: ')}" for e in errors]
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Normalise: rewrite DocJSON files into the canonical layout
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class NormalizeResult:
+    """What one :func:`normalize_docs` run found and did.
+
+    Attributes:
+        non_canonical: Project-relative paths (POSIX) of the DocJSON documents
+            that were not in canonical form.  Rewritten unless ``check`` or
+            ``error``.
+        written: The paths of ``non_canonical`` actually rewritten.
+        checked: DocJSON documents examined.
+        unreadable: Paths of files under a docs root with a DocJSON
+            extension that could not be read or parsed; left alone.
+        error: ``ERROR: ...`` when the run wrote nothing because a lock was
+            busy or a file changed into something unreadable under it, or
+            stopped at a file it could not write (``written`` then lists the
+            files rewritten before it); ``None`` otherwise.
+    """
+
+    non_canonical: list[str] = field(default_factory=list)
+    written: list[str] = field(default_factory=list)
+    checked: int = 0
+    unreadable: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+def canonical_doc_bytes(raw: bytes) -> tuple[bytes, dict]:
+    """Return the canonical bytes of a DocJSON file's *raw* bytes, and its parsed dict.
+
+    Canonical form is what every doc tool writes
+    (:func:`~axiom_graph.index.doc_io.dumps_doc_json`): 2-space indent,
+    line-based section content, LF line ends, one trailing newline.  A file
+    is canonical when its bytes equal the returned ones.
+
+    Args:
+        raw: The file's bytes.
+
+    Returns:
+        ``(canonical bytes, parsed dict with content decoded)``.
+
+    Raises:
+        ValueError: *raw* is not UTF-8 JSON (``UnicodeDecodeError`` and
+            ``json.JSONDecodeError`` are both ``ValueError``).
+    """
+    data = doc_content.loads_doc_json(raw.decode("utf-8"))
+    return dumps_doc_json(data).encode("utf-8"), data
+
+
+def _is_excluded(path: Path, excluded: list[Path]) -> bool:
+    """Whether *path* is one of *excluded* or lies under one of them."""
+    return any(path == ex or path.is_relative_to(ex) for ex in excluded)
+
+
+@task(
+    purpose="Rewrite every DocJSON document under the docs roots that is not in canonical form (line-based "
+    "content, LF, one trailing newline) through save_doc_json under the docs' write locks, or with check list them "
+    "and write nothing; the logical text, stamps and hashes are unchanged",
+    inputs="project_root, check flag, paths to leave alone",
+    outputs="NormalizeResult: non-canonical paths, the ones written, documents checked, unreadable files, error",
+)
+def normalize_docs(
+    project_root: str | Path,
+    *,
+    check: bool = False,
+    exclude: list[str | Path] | tuple[str | Path, ...] = (),
+) -> NormalizeResult:
+    """Put every DocJSON document under the configured docs roots into canonical form.
+
+    A document is canonical when its bytes equal what the doc tools write
+    for it (:func:`canonical_doc_bytes`).  The scheme-4 hashes ignore the
+    layout, so a rewrite changes no node hash, stamp or status; it only
+    changes how the file diffs.  Files that are not documents (JSON data
+    beside the docs) are skipped; files that cannot be parsed are reported.
+    The index is not touched: the build that follows sees the new bytes.
+
+    Precondition: an existing index must already be on the running hashing
+    scheme (re-stamped by a refresh, as ``build --normalize-docs`` does in
+    its Step 1 before calling this).  On an index still stamped under an
+    older scheme, whose envelope baselines hash the raw file bytes, the
+    rewrite changes those bytes and the next check flags every rewritten
+    doc's envelope.
+
+    Doc write safety: the write locks of every non-canonical document are
+    taken together (:func:`~axiom_graph.index.doc_io.lock_docs`, one
+    deadline) before the files are re-read, and every one is re-read and
+    parsed under the locks before the first is written.  A busy lock, or a
+    file that turned unreadable meanwhile, writes nothing.  Each write is
+    atomic (:func:`~axiom_graph.index.doc_io.save_doc_json`); a write that
+    fails part-way through the run stops it, and the result names the files
+    already rewritten (the rest are left as they were, and a re-run picks
+    them up).
+
+    Args:
+        project_root: The project root.
+        check: List the non-canonical documents and write nothing.
+        exclude: Files or directories (absolute, or relative to the project
+            root) whose documents are left as they are.
+
+    Returns:
+        :class:`NormalizeResult`.
+    """
+    root = Path(project_root).resolve()
+    result = NormalizeResult()
+
+    口 = Step(
+        step_num=1,
+        name="Find the documents",
+        purpose="Every DocJSON-extension file under the configured docs roots, minus the excluded paths",
+    )
+    config = AxiomGraphConfig.load(root)
+    excluded = [(Path(e) if Path(e).is_absolute() else root / e).resolve() for e in exclude]
+    files = [
+        f
+        for f in doc_ids.enumerate_doc_files(root, config.scan.docs_dirs, config.scan.docs_extensions)
+        if not _is_excluded(f.path.resolve(), excluded)
+    ]
+
+    口 = Step(
+        step_num=2,
+        name="Compare each document with its canonical form",
+        purpose="Read each file, skip non-documents, report unreadable files, and list the documents whose bytes "
+        "differ from their canonical bytes",
+    )
+    candidates: list[doc_ids.DocFile] = []
+    for f in files:
+        try:
+            raw = f.path.read_bytes()
+            canonical, data = canonical_doc_bytes(raw)
+        except (OSError, ValueError) as exc:
+            logger.warning("normalize_docs: cannot read %s, left as is: %s", f.rel_path, exc)
+            result.unreadable.append(f.rel_path)
+            continue
+        if not (isinstance(data, dict) and "title" in data and "sections" in data):
+            continue
+        result.checked += 1
+        if raw != canonical:
+            candidates.append(f)
+            result.non_canonical.append(f.rel_path)
+    if check or not candidates:
+        return result
+
+    口 = Step(
+        step_num=3,
+        name="Lock, re-read and rewrite",
+        purpose="Take every candidate's write lock under one deadline, re-read and parse each under the locks, "
+        "then save the non-canonical ones through save_doc_json",
+        critical="A busy lock or a file that no longer parses writes nothing",
+    )
+    try:
+        with lock_docs(root, [f.path for f in candidates]):
+            plans: list[tuple[doc_ids.DocFile, dict]] = []
+            for f in candidates:
+                try:
+                    raw = f.path.read_bytes()
+                    canonical, data = canonical_doc_bytes(raw)
+                except (OSError, ValueError) as exc:
+                    logger.warning("normalize_docs: cannot re-read %s under its lock: %s", f.rel_path, exc)
+                    result.error = f"ERROR: cannot read {f.rel_path}: {exc} -- nothing was written"
+                    return result
+                if raw != canonical:
+                    plans.append((f, data))
+            for f, data in plans:
+                try:
+                    if save_doc_json(f.path, data):
+                        result.written.append(f.rel_path)
+                except OSError as exc:
+                    # Each save is atomic, so this file is as it was; the ones
+                    # before it are rewritten and are reported in ``written``.
+                    done = ", ".join(result.written) or "none"
+                    logger.warning(
+                        "normalize_docs: cannot write %s: %s; %d document(s) already rewritten",
+                        f.rel_path,
+                        exc,
+                        len(result.written),
+                    )
+                    result.error = (
+                        f"ERROR: cannot write {f.rel_path}: {exc} -- already rewritten: {done}; "
+                        "the rest were left as they were (a re-run picks them up)"
+                    )
+                    return result
+    except DocLockTimeout as exc:
+        logger.warning("normalize_docs: %s -- nothing was written", exc)
+        result.error = f"ERROR: {exc} -- nothing was written"
+        return result
+    logger.info("normalize_docs: rewrote %d of %d document(s)", len(result.written), result.checked)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -4489,7 +5335,7 @@ def get_doc_diff(
     else:
         baseline_path = path_prefix + (baseline_file.path or read_path)
         try:
-            old_data = json.loads(baseline_file.content or "")
+            old_data = doc_content.loads_doc_json(baseline_file.content or "")
         except json.JSONDecodeError as exc:
             return {
                 "error": "parse_error",
@@ -4508,7 +5354,7 @@ def get_doc_diff(
             "reason": f"Current file not found: {file_path}",
         }
     try:
-        new_data = json.loads(current_file.read_text(encoding="utf-8"))
+        new_data = doc_content.read_doc_json(current_file)
     except json.JSONDecodeError as exc:
         return {
             "error": "parse_error",

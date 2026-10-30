@@ -1,4 +1,4 @@
-<!-- generated from axiom_graph::docs/consumer/get-started/connect-your-agent @ 0ff4c84fa946; do not edit -->
+<!-- generated from axiom_graph::docs/consumer/get-started/connect-your-agent @ 82124bbef4fd; do not edit -->
 
 # Connect Your Agent
 
@@ -67,7 +67,7 @@ The package also installs an `axiom-graph-mcp` command that starts the same serv
 
 ## How Your Agent Reads the Project
 
-The agent finds a node with `axiom_graph_search`, then reads only that node. Search returns one line per hit: the node id, a summary, and where it lives, with a line range for functions.
+The agent finds a node with `axiom_graph_search`, then reads only that node. Search returns one line per hit, best match first: the node id, a summary, and where it lives, with a line range for functions. `snippet=True` adds the matching text under each hit.
 
 ```
 axiom_graph_search(project_root, "invoice")
@@ -84,7 +84,7 @@ With an id, the agent reads one thing:
 | Call | Returns |
 |---|---|
 | `axiom_graph_source(project_root, node_id)` | The node's source: a function's lines, or a whole module |
-| `axiom_graph_read_doc(project_root, doc_id, outline=True)` | A doc's section tree: ids, headings and sizes |
+| `axiom_graph_read_doc(project_root, doc_id, outline=True)` | A doc's section tree: ids, headings, sizes and section tags; `depth=1` shows only the top level |
 | `axiom_graph_read_doc(project_root, section_ids=[...])` | Those sections and their subsections, as Markdown |
 | `axiom_graph_graph(project_root, node_id, direction="in")` | The node's neighbours: its module, the doc sections that describe it, the tests that call it |
 
@@ -102,14 +102,14 @@ Navigate:
 
 | Tool | What it does |
 |---|---|
-| `axiom_graph_search` | Full-text search over code and doc sections; `scope="code"` or `scope="docs"` narrows it |
+| `axiom_graph_search` | Full-text search over code and doc sections, best match first. `scope="code"` / `"docs"` and `prefix` / `exclude_prefix` narrow it, `snippet=True` shows the matching text, and `queries=[...]` answers several searches in one call. Frozen docs are left out unless `include_frozen=True`, and the header says how many matches that hid |
 | `axiom_graph_source` | The source of one node |
-| `axiom_graph_graph` | A node's incoming and outgoing edges (`direction="in"`, `"out"` or `"both"`) |
+| `axiom_graph_graph` | A node's incoming and outgoing edges (`direction="in"`, `"out"` or `"both"`). Give it a doc id and it shows the edges of the whole doc and its sections together, so `direction="in"` lists every link into the doc before you delete or freeze it |
 | `axiom_graph_list` | List nodes, filtered by type, tag, parent or file location |
 | `axiom_graph_list_tags` | Every tag in the index, with node counts |
 | `axiom_graph_list_undocumented` | Nodes that no doc section links to |
 | `axiom_graph_render` | One node, or a page of nodes, as text at detail level 0 to 3 |
-| `axiom_graph_sql` | A read-only SQL query against the index |
+| `axiom_graph_sql` | A read-only SQL query against the index. A query that fails lists the tables and their columns; `max_cell_chars=0` shows long values in full |
 | `axiom_graph_workflow_list` | Workflows, tasks and state machines, with their purpose and location |
 | `axiom_graph_workflow_detail` | The ordered steps of one workflow or task |
 | `axiom_graph_workflow_export` | Write the workflows you name (`workflow_ids`) or every workflow in some `files`, with the code their steps reach, to one shareable HTML page; `format="json"` writes a JSON bundle |
@@ -118,13 +118,13 @@ Docs:
 
 | Tool | What it does |
 |---|---|
-| `axiom_graph_read_doc` | A doc as Markdown: whole, one section, chosen `section_ids`, or its outline |
+| `axiom_graph_read_doc` | A doc as Markdown: whole, one section, chosen `section_ids`, or its outline (`depth` limits it; with `fields=[...]` and `where={...}` the outline shows chosen `**Label.** value` lines and keeps only matching sections). Section tags show beside each heading, and `doc_id="list"` lists docs with their tags, filtered by `tag` / `without_tag` |
 | `axiom_graph_write_doc` | Create a DocJSON doc, or replace one whole; `expected_hash` refuses the overwrite if the doc changed since you read it |
 | `axiom_graph_clone_doc` | Copy a doc to a new one; `set_sections` replaces named sections' content and `omit_sections` drops sections |
 | `axiom_graph_update_section` | Replace a section's content, heading or id; `addresses=[...]` names the changed nodes the edit answers, `edits=[...]` batches many edits |
 | `axiom_graph_patch_section` | Append to, prepend to, or replace one exact match in a section; takes `addresses=[...]` and `edits=[...]` the same way |
-| `axiom_graph_add_section` | Add sections to an existing doc |
-| `axiom_graph_delete_section` | Delete a section and its subsections |
+| `axiom_graph_add_section` | Add sections to an existing doc; one call can add to several docs |
+| `axiom_graph_delete_section` | Delete a section and its subsections; `section_ids=[...]` can span docs |
 | `axiom_graph_delete_doc` | Delete a doc and its file |
 | `axiom_graph_update_doc_meta` | Change a doc's title or tags |
 | `axiom_graph_add_link` | Link a doc section to the code it describes, so drift flags it |

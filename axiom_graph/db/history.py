@@ -1,6 +1,10 @@
-"""Axiom-graph DB: node history rows + since-cutoff resolution.
+"""Axiom-graph DB: node history rows, checkpoints + since-cutoff resolution.
 
-Covers the ``node_history`` table (``get_history``,
+Covers the ``checkpoints`` table (``insert_checkpoint_conn``,
+``latest_checkpoint_conn``, ``match_checkpoint_conn``,
+``list_checkpoints_conn``, ``checkpoint_shas_conn``; one row per
+``history checkpoint`` since schema v6), the symmetric SHA prefix rule
+(``sha_prefix_matches`` / ``sha_in``), the ``node_history`` table (``get_history``,
 ``get_agent_verified_nodes``, ``get_history_since``,
 ``resolve_since_cutoff``, ``list_reference_points``,
 ``filter_history_rows``, ``build_node_types_map``, ``get_history_for_resolution``,
@@ -14,6 +18,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -47,36 +52,146 @@ def get_history(db_path: Path, node_id: str, limit: int = 10) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def latest_git_shas_conn(conn, node_ids, window: int = 50) -> dict[str, str]:
-    """Return each node's newest ``git_sha`` among its *window* newest history rows, in one query.
+def get_history_with_checkpoints(db_path: Path, node_id: str, limit: int = 100) -> list[dict]:
+    """Return a node's newest real history rows with the checkpoints of its lifetime merged in, newest first.
 
-    The batched form of reading :func:`get_history` (``limit=window``) per
-    node and taking the first row that carries a SHA.  Nodes with no such
-    row are absent from the result.
+    The node's newest *limit* ``node_history`` rows (max 100), then every
+    checkpoint created no earlier than the node's first recorded history
+    row, merged by time: a checkpoint goes before every real row it is not
+    older than.  A node created after a checkpoint never shows it, as when
+    checkpoints were per-node rows.  Checkpoints no longer use up the row
+    cap.  One connection, two queries.
+
+    Merged checkpoints are shaped like history rows: ``id`` ``None``,
+    ``change_type`` ``CHECKPOINT``, ``scanned_at`` the checkpoint's
+    ``created_at``, ``meta`` ``{"message": ...}`` JSON (or ``None``),
+    ``preserved`` 1, plus ``checkpoint_id``.
+
+    Args:
+        db_path: Path to the axiom-graph DB.
+        node_id: The node.
+        limit: How many real rows to read (capped at 100).
+
+    Returns:
+        Row dicts with keys id, node_id, scanned_at, change_type, git_sha,
+        meta, preserved (and checkpoint_id on checkpoints).
+    """
+    limit = min(limit, _HISTORY_ROW_LIMIT)
+    with _connect(db_path) as conn:
+        real = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT {_HISTORY_COLUMNS} FROM node_history WHERE node_id = ? ORDER BY id DESC LIMIT ?",
+                (node_id, limit),
+            ).fetchall()
+        ]
+        if not real:
+            return []
+        checkpoints = _checkpoint_rows(
+            conn,
+            f"SELECT {_CHECKPOINT_COLUMNS} FROM checkpoints "
+            "WHERE created_at >= (SELECT MIN(scanned_at) FROM node_history WHERE node_id = ?) "
+            f"{_CHECKPOINT_NEWEST_FIRST}",
+            (node_id,),
+        )
+    pending = [
+        {
+            "id": None,
+            "node_id": node_id,
+            "scanned_at": c["created_at"],
+            "change_type": "CHECKPOINT",
+            "git_sha": c["git_sha"],
+            "meta": json.dumps({"message": c["message"]}) if c["message"] is not None else None,
+            "preserved": 1,
+            "checkpoint_id": c["id"],
+        }
+        for c in checkpoints
+    ]
+    merged: list[dict] = []
+    for row in real:
+        while pending and pending[0]["scanned_at"] >= row["scanned_at"]:
+            merged.append(pending.pop(0))
+        merged.append(row)
+    merged.extend(pending)
+    return merged
+
+
+def latest_git_shas_conn(conn, node_ids, window: int = 50) -> dict[str, str]:
+    """Return each node's newest ``git_sha``, checkpoints of its lifetime included, in one query per 500 nodes.
+
+    Answers as when checkpoints were per-node history rows: per node, the
+    newer of its newest SHA-bearing row among its *window* newest
+    ``node_history`` rows and the newest checkpoint with a SHA created no
+    earlier than the node's first recorded row (the rule
+    :func:`get_history_with_checkpoints` merges by; a checkpoint wins a
+    tie).  Only the newest SHA-bearing checkpoint can be that checkpoint,
+    so it is read once.  Nodes with neither are absent from the result.
 
     Args:
         conn: Open connection.
         node_ids: The nodes to look up.
-        window: How many of each node's newest rows to search.
+        window: How many of each node's newest real rows to search.
 
     Returns:
         ``{node_id: git_sha}``.
     """
     ids = sorted(set(node_ids))
     window = min(window, _HISTORY_ROW_LIMIT)
+    newest = _checkpoint_rows(
+        conn,
+        f"SELECT created_at, git_sha FROM checkpoints WHERE git_sha IS NOT NULL AND git_sha != '' "
+        f"{_CHECKPOINT_NEWEST_FIRST} LIMIT 1",
+    )
+    checkpoint = newest[0] if newest else None
     out: dict[str, str] = {}
     for start in range(0, len(ids), 500):
         chunk = ids[start : start + 500]
         rows = conn.execute(
-            "SELECT node_id, git_sha FROM ("
-            "  SELECT node_id, git_sha, ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY id DESC) AS rn"
+            "SELECT node_id, git_sha, scanned_at, first_seen FROM ("
+            "  SELECT node_id, git_sha, scanned_at,"
+            "    ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY id DESC) AS rn,"
+            "    MIN(scanned_at) OVER (PARTITION BY node_id) AS first_seen"
             f"  FROM node_history WHERE node_id IN ({','.join('?' * len(chunk))})"
-            ") WHERE rn <= ? AND git_sha IS NOT NULL AND git_sha != '' ORDER BY node_id, rn",
+            ") WHERE rn = 1 OR (rn <= ? AND git_sha IS NOT NULL AND git_sha != '') ORDER BY node_id, rn",
             (*chunk, window),
         ).fetchall()
-        for node_id, sha in rows:
-            out.setdefault(node_id, sha)
+        real: dict[str, tuple[str, str]] = {}
+        first_seen: dict[str, str] = {}
+        for node_id, sha, scanned_at, first in rows:
+            first_seen.setdefault(node_id, first)
+            if sha and node_id not in real:
+                real[node_id] = (sha, scanned_at)
+        for node_id, first in first_seen.items():
+            row = real.get(node_id)
+            in_lifetime = checkpoint is not None and checkpoint["created_at"] >= first
+            if in_lifetime and (row is None or checkpoint["created_at"] >= row[1]):
+                out[node_id] = checkpoint["git_sha"]
+            elif row is not None:
+                out[node_id] = row[0]
     return out
+
+
+def _checkpoint_rows(conn, sql: str, params=()) -> list:
+    """Run a query on the ``checkpoints`` table; no rows when the table does not exist yet.
+
+    An index from before schema v6 has no ``checkpoints`` table until its
+    first ``build`` or ``check`` upgrades it; until then it holds no
+    checkpoint a reader can use.
+
+    Args:
+        conn: Open connection.
+        sql: A ``SELECT`` reading ``checkpoints``.
+        params: Its parameters.
+
+    Returns:
+        The fetched rows, or ``[]`` when the table is missing.
+    """
+    try:
+        return conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table: checkpoints" in str(exc):
+            return []
+        raise
 
 
 def get_agent_verified_nodes(db_path: Path) -> list[dict]:
@@ -260,6 +375,200 @@ _SHA_PREFIX_MATCH = (
 )
 
 
+def sha_prefix_matches(stored: str | None, requested: str | None) -> bool:
+    """Return whether two SHAs name the same commit under the symmetric prefix rule.
+
+    The Python twin of :data:`_SHA_PREFIX_MATCH`: the shorter of the two
+    (compared case-insensitively) must be a prefix of the longer, and the
+    stored SHA must be at least :data:`MIN_SHA_PREFIX` characters long.
+
+    Args:
+        stored: A SHA as the index stores it (full or a legacy prefix).
+        requested: The SHA to compare it with.
+
+    Returns:
+        ``True`` when they match.
+    """
+    if not stored or not requested or len(stored) < MIN_SHA_PREFIX:
+        return False
+    a, b = stored.lower(), requested.strip().lower()
+    return a.startswith(b) if len(a) >= len(b) else b.startswith(a)
+
+
+def sha_in(sha: str | None, stored: set[str]) -> bool:
+    """Return whether *sha* matches any SHA in *stored* under the symmetric prefix rule.
+
+    Checks one prefix per distinct stored length plus the stored SHAs
+    *sha* is a prefix of, so a large *stored* set costs no per-member
+    comparison loop for the common full-SHA case.
+
+    Args:
+        sha: The SHA to look up (e.g. a full commit SHA from ``git log``).
+        stored: SHAs as the index stores them.
+
+    Returns:
+        ``True`` when some member of *stored* matches *sha*.
+    """
+    return sha_lookup(stored)(sha)
+
+
+def sha_lookup(stored: set[str]):
+    """Return a test for "matches a SHA in *stored*", with *stored* normalised once.
+
+    :func:`sha_in` for many lookups against one set: the lower-cased set
+    and its distinct lengths are built here, not per lookup.
+
+    Args:
+        stored: SHAs as the index stores them.
+
+    Returns:
+        A function taking a SHA (or ``None``) and returning whether it
+        matches a member of *stored* under the symmetric prefix rule.
+    """
+    lowered = frozenset(s.lower() for s in stored if s and len(s) >= MIN_SHA_PREFIX)
+    lengths = sorted({len(s) for s in lowered})
+
+    def matches(sha: str | None) -> bool:
+        if not sha:
+            return False
+        key = sha.strip().lower()
+        if any(key[:length] in lowered for length in lengths if length <= len(key)):
+            return True
+        return any(s.startswith(key) for s in lowered if len(s) > len(key))
+
+    return matches
+
+
+# ---------------------------------------------------------------------------
+# Checkpoints (schema v6): one row per ``history checkpoint`` call
+# ---------------------------------------------------------------------------
+
+_CHECKPOINT_COLUMNS = "id, created_at, git_sha, message"
+
+#: Newest first.  Ids rise with time (the v6 migration inserts oldest
+#: first), so the id breaks ties between checkpoints created at one instant.
+_CHECKPOINT_NEWEST_FIRST = "ORDER BY created_at DESC, id DESC"
+
+
+def insert_checkpoint_conn(
+    conn,
+    git_sha: str | None,
+    message: str | None = None,
+    created_at: str | None = None,
+) -> int:
+    """Insert one checkpoint row on an open connection.
+
+    Args:
+        conn: Open connection; the caller commits.
+        git_sha: The commit the checkpoint marks (full SHA), or ``None``
+            outside a git repository.
+        message: Optional checkpoint message.
+        created_at: ISO-8601 time; defaults to now (UTC).
+
+    Returns:
+        The new checkpoint's id.
+    """
+    cursor = conn.execute(
+        "INSERT INTO checkpoints (created_at, git_sha, message) VALUES (?, ?, ?)",
+        (created_at or _now_utc(), git_sha, message),
+    )
+    return int(cursor.lastrowid)
+
+
+def insert_checkpoint(
+    db_path: Path,
+    git_sha: str | None,
+    message: str | None = None,
+    created_at: str | None = None,
+) -> int:
+    """Insert one checkpoint row, opening and committing its own connection.
+
+    Args:
+        db_path: Path to the axiom-graph DB.
+        git_sha: The commit the checkpoint marks, or ``None``.
+        message: Optional checkpoint message.
+        created_at: ISO-8601 time; defaults to now (UTC).
+
+    Returns:
+        The new checkpoint's id.
+    """
+    with _connect(db_path) as conn:
+        return insert_checkpoint_conn(conn, git_sha, message=message, created_at=created_at)
+
+
+def latest_checkpoint_conn(conn) -> dict | None:
+    """Return the newest checkpoint (with or without a SHA), or ``None``.
+
+    Args:
+        conn: Open connection.
+
+    Returns:
+        A dict with keys id, created_at, git_sha, message.
+    """
+    rows = _checkpoint_rows(conn, f"SELECT {_CHECKPOINT_COLUMNS} FROM checkpoints {_CHECKPOINT_NEWEST_FIRST} LIMIT 1")
+    return dict(rows[0]) if rows else None
+
+
+def match_checkpoint_conn(conn, sha: str) -> dict | None:
+    """Return the newest checkpoint whose SHA matches *sha* by the symmetric prefix rule.
+
+    A 40-char *sha* matches a legacy 12-char checkpoint and a short *sha*
+    matches a full one.  Checkpoints without a SHA never match.
+
+    Args:
+        conn: Open connection.
+        sha: The requested SHA or prefix.
+
+    Returns:
+        A dict with keys id, created_at, git_sha, message, or ``None``.
+    """
+    rows = _checkpoint_rows(
+        conn,
+        f"SELECT {_CHECKPOINT_COLUMNS} FROM checkpoints WHERE {_SHA_PREFIX_MATCH} {_CHECKPOINT_NEWEST_FIRST} LIMIT 1",
+        {"sha": sha.strip().lower()},
+    )
+    return dict(rows[0]) if rows else None
+
+
+def list_checkpoints_conn(conn) -> list[dict]:
+    """Return every checkpoint, newest first.
+
+    Args:
+        conn: Open connection.
+
+    Returns:
+        Dicts with keys id, created_at, git_sha, message.
+    """
+    rows = _checkpoint_rows(conn, f"SELECT {_CHECKPOINT_COLUMNS} FROM checkpoints {_CHECKPOINT_NEWEST_FIRST}")
+    return [dict(r) for r in rows]
+
+
+def checkpoint_shas_conn(conn) -> set[str]:
+    """Return the distinct SHAs checkpoints were recorded at (as stored, full or legacy short).
+
+    Args:
+        conn: Open connection.
+
+    Returns:
+        The set of non-NULL checkpoint SHAs.
+    """
+    rows = _checkpoint_rows(conn, "SELECT DISTINCT git_sha FROM checkpoints WHERE git_sha IS NOT NULL")
+    return {r[0] for r in rows}
+
+
+def get_checkpoint_shas(db_path: Path) -> set[str]:
+    """Return the distinct SHAs checkpoints were recorded at; see :func:`checkpoint_shas_conn`.
+
+    Args:
+        db_path: Path to the axiom-graph DB.
+
+    Returns:
+        The set of non-NULL checkpoint SHAs.
+    """
+    with _connect(db_path) as conn:
+        return checkpoint_shas_conn(conn)
+
+
 @task(
     purpose="Resolve the reference point for a since query",
     inputs="db_path, optional since_sha (git SHA prefix), optional since_timestamp (ISO-8601), "
@@ -277,15 +586,17 @@ def resolve_since_cutoff(
 
     Resolution order:
 
-    1. *since_sha* → match a CHECKPOINT by git_sha prefix.
-    2. *since_sha* → match any history row by git_sha prefix (picks up
-       INITIAL, content events, etc. — works after ``axiom-graph init``).
+    1. *since_sha* → match a checkpoint (``checkpoints`` table) by git_sha
+       prefix; the cutoff is its ``created_at``.
+    2. *since_sha* → match any ``node_history`` row by git_sha prefix (picks
+       up INITIAL, content events, etc. — works after ``axiom-graph init``).
     3. *since_sha* unknown to the index → ask git (needs *project_root*);
        the cutoff is that commit's committer time in UTC.
     4. *since_timestamp* → use directly.
-    5. Fallback (only when no *since_sha* was given) → most recent CHECKPOINT.
-    6. Fallback (only when no *since_sha* was given) → most recent history row
-       with a git_sha.  Nothing at all → source ``none`` (whole history).
+    5. Fallback (only when no *since_sha* was given) → most recent checkpoint.
+    6. Fallback (only when no *since_sha* was given) → most recent
+       ``node_history`` row with a git_sha.  Nothing at all → source
+       ``none`` (whole history).
 
     Prefix matching is symmetric — a 40-char SHA matches a legacy 12-char
     checkpoint and a 12-char prefix matches a 40-char build row.  An
@@ -319,19 +630,15 @@ def resolve_since_cutoff(
 
             口 = Step(
                 step_num=1,
-                name="Match CHECKPOINT by SHA prefix",
-                purpose="Prefer explicit reference points — their timestamps have intentional meaning",
+                name="Match a checkpoint by SHA prefix",
+                purpose="Prefer explicit reference points — their timestamps have intentional meaning; "
+                "the newest matching row of the checkpoints table, its created_at is the cutoff",
             )
-            row = conn.execute(
-                f"""
-                SELECT scanned_at, git_sha FROM node_history
-                WHERE change_type = 'CHECKPOINT' AND {_SHA_PREFIX_MATCH}
-                ORDER BY id DESC LIMIT 1
-                """,
-                {"sha": sha_key},
-            ).fetchone()
-            if row:
-                return Resolution(row["scanned_at"], row["git_sha"], SOURCE_CHECKPOINT, requested_sha=since_sha)
+            checkpoint = match_checkpoint_conn(conn, sha_key)
+            if checkpoint:
+                return Resolution(
+                    checkpoint["created_at"], checkpoint["git_sha"], SOURCE_CHECKPOINT, requested_sha=since_sha
+                )
 
             口 = Step(
                 step_num=2,
@@ -402,18 +709,13 @@ def resolve_since_cutoff(
 
         口 = Step(
             step_num=5,
-            name="Fallback: most recent CHECKPOINT",
-            purpose="Default no-args resolution — find the last named reference point",
+            name="Fallback: most recent checkpoint",
+            purpose="Default no-args resolution — the newest row of the checkpoints table, "
+            "with or without a SHA, is the last named reference point",
         )
-        row = conn.execute(
-            """
-            SELECT scanned_at, git_sha FROM node_history
-            WHERE change_type = 'CHECKPOINT'
-            ORDER BY id DESC LIMIT 1
-            """,
-        ).fetchone()
-        if row:
-            return Resolution(row["scanned_at"], row["git_sha"], SOURCE_DEFAULT_CHECKPOINT)
+        checkpoint = latest_checkpoint_conn(conn)
+        if checkpoint:
+            return Resolution(checkpoint["created_at"], checkpoint["git_sha"], SOURCE_DEFAULT_CHECKPOINT)
 
         口 = Step(
             step_num=6,
@@ -435,83 +737,119 @@ def resolve_since_cutoff(
 
 
 def get_index_head_sha(db_path: Path) -> str | None:
-    """Return the git SHA the index was most recently built at.
+    """Return the git SHA the index was most recently built (or checkpointed) at.
 
-    The ``git_sha`` on the most recent ``node_history`` row — i.e. the commit
-    the live index currently reflects.  Used to report how far the index lags
-    the working-tree HEAD.  ``None`` when no history row carries a SHA.
+    The ``git_sha`` of the newest ``node_history`` row that carries one, or
+    of the newest checkpoint with a SHA when that checkpoint is at least as
+    recent -- i.e. the commit the live index currently reflects.  Used to
+    report how far the index lags the working-tree HEAD.  ``None`` when
+    neither carries a SHA.
+
+    A newer checkpoint counts on purpose: before schema v6 a checkpoint was
+    a batch of ``node_history`` rows, so the newest row of any kind (a
+    checkpoint included) answered this, and keeping checkpoints in the
+    comparison keeps that answer.
     """
     with _connect(db_path) as conn:
         row = conn.execute(
             """
-            SELECT git_sha FROM node_history
+            SELECT scanned_at, git_sha FROM node_history
             WHERE git_sha IS NOT NULL
             ORDER BY id DESC LIMIT 1
             """,
         ).fetchone()
+        newest = _checkpoint_rows(
+            conn,
+            f"SELECT created_at, git_sha FROM checkpoints WHERE git_sha IS NOT NULL {_CHECKPOINT_NEWEST_FIRST} LIMIT 1",
+        )
+    checkpoint = newest[0] if newest else None
+    if checkpoint and (row is None or checkpoint["created_at"] >= row["scanned_at"]):
+        return checkpoint["git_sha"]
     return row["git_sha"] if row else None
 
 
-def get_indexed_shas(db_path: Path) -> set[str]:
-    """Return the set of distinct git SHAs present in ``node_history``.
+def get_commit_picker_shas(db_path: Path) -> tuple[set[str], set[str]]:
+    """Return ``(checkpoint SHAs, indexed SHAs)`` on one connection, for the viz commit picker.
 
-    A commit is a valid ``since`` reference point iff it appears here.  The
-    commit picker uses this to mark which commits can actually be resolved
-    (the rest are faded out).
+    The pair :func:`get_checkpoint_shas` and :func:`get_indexed_shas`
+    return, read on one connection.
+
+    Args:
+        db_path: Path to the axiom-graph DB.
+
+    Returns:
+        The checkpoint SHAs, and every SHA history rows or checkpoints recorded.
+    """
+    with _connect(db_path) as conn:
+        checkpoints = checkpoint_shas_conn(conn)
+        rows = conn.execute("SELECT DISTINCT git_sha FROM node_history WHERE git_sha IS NOT NULL").fetchall()
+    return checkpoints, {r["git_sha"] for r in rows} | checkpoints
+
+
+def get_indexed_shas(db_path: Path) -> set[str]:
+    """Return the distinct git SHAs the index recorded: history rows and checkpoints.
+
+    A commit is a valid ``since`` reference point iff it matches one of
+    these (by the symmetric prefix rule: a checkpoint may store a legacy
+    12-char SHA, see :func:`sha_in`).  The commit picker uses this to mark
+    which commits can actually be resolved (the rest are faded out).
     """
     with _connect(db_path) as conn:
         rows = conn.execute(
             "SELECT DISTINCT git_sha FROM node_history WHERE git_sha IS NOT NULL",
         ).fetchall()
-    return {r["git_sha"] for r in rows}
+        shas = {r["git_sha"] for r in rows}
+        shas |= checkpoint_shas_conn(conn)
+    return shas
+
+
+def _group_checkpoints_by_commit(checkpoints: list[dict]) -> list[tuple[str, list[dict]]]:
+    """Group checkpoints whose SHAs name the same commit, longest SHA as the key.
+
+    A legacy 12-char checkpoint SHA folds into a full checkpoint SHA it
+    prefixes, so one commit lists once.
+
+    Args:
+        checkpoints: Checkpoint dicts, newest first; those without a SHA
+            are skipped.
+
+    Returns:
+        ``(sha, checkpoints newest first)`` pairs, in no particular order.
+    """
+    keys: list[str] = []
+    for sha in sorted({c["git_sha"] for c in checkpoints if c["git_sha"]}, key=len, reverse=True):
+        if not any(sha_prefix_matches(key, sha) for key in keys):
+            keys.append(sha)
+    groups: dict[str, list[dict]] = {key: [] for key in keys}
+    for checkpoint in checkpoints:
+        sha = checkpoint["git_sha"]
+        if sha:
+            key = next(k for k in keys if sha_prefix_matches(k, sha))
+            groups[key].append(checkpoint)
+    return list(groups.items())
 
 
 def list_reference_points(db_path: Path) -> list[dict]:
     """Return available reference points for ``axiom-graph report --since-sha``.
 
-    Returns a list of dicts with keys: git_sha, scanned_at, type
-    ("checkpoint" or "build"), message (checkpoint message or None),
-    and row_count (number of history rows with that SHA).
+    Checkpoints first, then build SHAs, each newest first (a checkpoint by
+    the first checkpoint at its commit, a build by its first history row).
+    One entry per checkpoint commit: checkpoints whose SHAs match by the
+    symmetric prefix rule (a legacy 12-char SHA and the full one) list once,
+    under the longer SHA, with the newest checkpoint's message.  A build
+    SHA that matches a listed checkpoint is not repeated.
+
+    Returns a list of dicts with keys: git_sha, scanned_at (the earliest
+    checkpoint or history row at that SHA), type ("checkpoint" or "build"),
+    message (checkpoint message or None), and row_count (number of
+    ``node_history`` rows with that SHA, prefix-matched for a checkpoint;
+    0 for a checkpoint at a commit no build recorded).
     """
     with _connect(db_path) as conn:
-        # Checkpoints first
-        checkpoints = conn.execute(
-            """
-            SELECT git_sha, MIN(scanned_at) as scanned_at, meta,
-                   COUNT(*) as row_count
-            FROM node_history
-            WHERE change_type = 'CHECKPOINT' AND git_sha IS NOT NULL
-            GROUP BY git_sha
-            ORDER BY MIN(id) DESC
-            """,
-        ).fetchall()
-
-        seen_shas: set[str] = set()
-        results: list[dict] = []
-        for row in checkpoints:
-            sha = row["git_sha"]
-            seen_shas.add(sha)
-            message = None
-            if row["meta"]:
-                try:
-                    message = json.loads(row["meta"]).get("message")
-                except Exception:
-                    pass
-            results.append(
-                {
-                    "git_sha": sha,
-                    "scanned_at": row["scanned_at"],
-                    "type": "checkpoint",
-                    "message": message,
-                    "row_count": row["row_count"],
-                }
-            )
-
-        # Distinct build SHAs (not already listed as checkpoints)
+        checkpoints = list_checkpoints_conn(conn)
         builds = conn.execute(
             """
-            SELECT git_sha, MIN(scanned_at) as first_seen,
-                   MAX(scanned_at) as last_seen, COUNT(*) as row_count
+            SELECT git_sha, MIN(scanned_at) AS first_seen, COUNT(*) AS row_count
             FROM node_history
             WHERE git_sha IS NOT NULL AND change_type != 'CHECKPOINT'
             GROUP BY git_sha
@@ -519,21 +857,46 @@ def list_reference_points(db_path: Path) -> list[dict]:
             """,
         ).fetchall()
 
-        for row in builds:
-            sha = row["git_sha"]
-            if sha in seen_shas:
-                continue
-            results.append(
+    build_rows = [dict(r) for r in builds]
+    claimed: set[str] = set()
+    listed: list[tuple[str, int, dict]] = []
+    for sha, group in _group_checkpoints_by_commit(checkpoints):
+        shas = {c["git_sha"] for c in group}
+        row_count = 0
+        for build in build_rows:
+            if build["git_sha"] not in claimed and any(sha_prefix_matches(s, build["git_sha"]) for s in shas):
+                claimed.add(build["git_sha"])
+                row_count += build["row_count"]
+        first = min(group, key=lambda c: (c["created_at"], c["id"]))
+        listed.append(
+            (
+                first["created_at"],
+                first["id"],
                 {
                     "git_sha": sha,
-                    "scanned_at": row["first_seen"],
-                    "type": "build",
-                    "message": None,
-                    "row_count": row["row_count"],
-                }
+                    "scanned_at": first["created_at"],
+                    "type": "checkpoint",
+                    "message": group[0]["message"],
+                    "row_count": row_count,
+                },
             )
+        )
+    listed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    results = [entry for _, _, entry in listed]
 
-        return results
+    for build in build_rows:
+        if build["git_sha"] in claimed:
+            continue
+        results.append(
+            {
+                "git_sha": build["git_sha"],
+                "scanned_at": build["first_seen"],
+                "type": "build",
+                "message": None,
+                "row_count": build["row_count"],
+            }
+        )
+    return results
 
 
 def filter_history_rows(
@@ -631,6 +994,26 @@ def insert_history_row_conn(
         VALUES (?, ?, ?, ?, ?, ?)
         """,
         (node_id, _now_utc(), change_type, git_sha, meta, 1 if preserved else 0),
+    )
+
+
+def insert_history_rows_conn(conn, rows: list[tuple[str, str, str | None]]) -> None:
+    """Insert many non-preserved history rows in one statement on an open connection.
+
+    Args:
+        conn: Open SQLite connection (caller owns the transaction).
+        rows: ``(node_id, change_type, meta)`` per row; every row gets the
+            same ``scanned_at``, no git sha, and ``preserved = 0``.
+    """
+    if not rows:
+        return
+    now = _now_utc()
+    conn.executemany(
+        """
+        INSERT INTO node_history (node_id, scanned_at, change_type, git_sha, meta, preserved)
+        VALUES (?, ?, ?, NULL, ?, 0)
+        """,
+        [(node_id, now, change_type, meta) for node_id, change_type, meta in rows],
     )
 
 
@@ -1074,8 +1457,10 @@ def latest_verification_rows_conn(conn, node_ids) -> dict[str, dict]:
 __all__ = [
     "latest_verification_rows_conn",
     "insert_history_row_conn",
+    "insert_history_rows_conn",
     "record_realigned_if_stale_conn",
     "get_history",
+    "get_history_with_checkpoints",
     "latest_git_shas_conn",
     "get_agent_verified_nodes",
     "get_history_since",
@@ -1093,8 +1478,19 @@ __all__ = [
     "SOURCE_NONE",
     "SOURCE_UNRESOLVED",
     "get_index_head_sha",
+    "get_commit_picker_shas",
     "get_indexed_shas",
     "list_reference_points",
+    "sha_prefix_matches",
+    "sha_in",
+    "sha_lookup",
+    "insert_checkpoint_conn",
+    "insert_checkpoint",
+    "latest_checkpoint_conn",
+    "match_checkpoint_conn",
+    "list_checkpoints_conn",
+    "checkpoint_shas_conn",
+    "get_checkpoint_shas",
     "filter_history_rows",
     "normalize_patterns",
     "build_node_types_map",

@@ -151,9 +151,15 @@ from axiom_graph.project.mcp_tools import (  # noqa: E402
 @_tool()
 @_timed_tool
 @_copy_doc(_impl_sql)
-def axiom_graph_sql(project_root: str, query: str, max_results: int = 50, max_rows: int | None = None) -> str:
+def axiom_graph_sql(
+    project_root: str,
+    query: str,
+    max_results: int = 50,
+    max_rows: int | None = None,
+    max_cell_chars: int = 80,
+) -> str:
     effective = max_rows if max_rows is not None else max_results
-    return _impl_sql(project_root, query, effective)
+    return _impl_sql(project_root, query, effective, max_cell_chars)
 
 
 @_tool()
@@ -204,13 +210,18 @@ def axiom_graph_graph(
 @_copy_doc(_impl_search)
 def axiom_graph_search(
     project_root: str,
-    query: str,
+    query: str = "",
     level: int | None = None,
     max_results: int = 20,
     node_type: str | None = None,
     scope: str = "all",
     tag: str | None = None,
     offset: int = 0,
+    queries: list[str] | None = None,
+    prefix: str | list[str] | None = None,
+    exclude_prefix: str | list[str] | None = None,
+    snippet: bool = False,
+    include_frozen: bool = False,
 ) -> str:
     return _impl_search(
         project_root,
@@ -221,6 +232,11 @@ def axiom_graph_search(
         scope,
         tag,
         offset=offset,
+        queries=queries,
+        prefix=prefix,
+        exclude_prefix=exclude_prefix,
+        snippet=snippet,
+        include_frozen=include_frozen,
     )
 
 
@@ -370,6 +386,11 @@ def axiom_graph_read_doc(
     max_results: int | None = None,
     prefix: str | None = None,
     outline: bool = False,
+    tag: str | list[str] | None = None,
+    without_tag: str | list[str] | None = None,
+    depth: int | None = None,
+    fields: list[str] | None = None,
+    where: dict[str, str | list[str]] | None = None,
 ) -> str:
     """Read DocJSON documents as Markdown, within a character budget.
 
@@ -388,19 +409,40 @@ def axiom_graph_read_doc(
     pass as ``section_ids`` next; a single section larger than the budget
     is cut and ends with the ``offset`` to resume from.
 
+    A section with tags of its own shows them after the id comment on its
+    heading line: ``## Heading  <!-- id: ... -->  [tags: a, b]``.
+
     With ``outline=True`` the same targets come back as a section tree
     instead of bodies: a header line per doc (id, title, section count,
     total size, and its tags when it has any), then one line per section,
     indented by depth, with its
     full id, heading, the rendered size of its subtree (what a read of it
-    spends against ``max_chars``), its subsection count when non-zero, and
-    ``[STATUS]`` when its node is not VERIFIED.
+    spends against ``max_chars``), its subsection count when non-zero, its
+    tags as ``[tags: a, b]``, and ``[STATUS]`` when its node is not
+    VERIFIED.
+
+    An outline can also read ``**Label.** value`` lines in each section's
+    own body.  ``fields=["Owner", "Due"]`` adds ``Owner: ops  Due: friday``
+    to each line (a label the section lacks is left off), and
+    ``where={"State": "open"}`` lists only the sections whose ``State`` is
+    ``open``; each doc header then ends its counts with ``N matching``.  A
+    label is bold text ending in a period that starts a line (after a list
+    marker or ``>``) or follows ``—``, ``–``, ``|`` or ``;`` on the line, so
+    ``**Owner.** `ops` — **State.** `open``` holds two.  Its value is the
+    rest of the line up to the next label, trimmed, with one leading
+    separator, one trailing separator and enclosing backticks removed.
+    Labels match in any case, values exactly; lines in code fences are
+    skipped.
+
+    The doc list (``doc_id="list"``) gives one line per doc:
+    ``{id}  {title}  [tags: a, b]  [{file}]``.
 
     Args:
         project_root: Absolute path to the indexed project.
         doc_id: Full doc node ID, e.g. ``myproject::docs/architecture``.
             Pass ``"list"`` to list the indexed docs (paged with
-            ``max_results`` / ``offset``, filtered with ``prefix``).
+            ``max_results`` / ``offset``, filtered with ``prefix``,
+            ``tag`` and ``without_tag``).
         section: Optional short slug to read one section and its children,
             e.g. ``"problem"`` or ``"architecture"``.  The slug is matched
             against the dot-path after the last ``::``, exactly first, then
@@ -420,9 +462,24 @@ def axiom_graph_read_doc(
         max_results: For ``doc_id="list"``, the most docs to return.
         prefix: For ``doc_id="list"``, keep only doc IDs starting with it,
             with or without the ``project::`` part.
-        outline: List the section tree (ids, headings, sizes, non-VERIFIED
-            statuses) instead of the bodies.  Not valid with
+        outline: List the section tree (ids, headings, sizes, tags,
+            non-VERIFIED statuses) instead of the bodies.  Not valid with
             ``doc_id="list"`` or a non-zero ``offset``.
+        tag: For ``doc_id="list"``, keep only docs that have this tag, or
+            every tag of a list.
+        without_tag: For ``doc_id="list"``, drop docs that have this tag,
+            or any tag of a list -- e.g. ``["completed", "archived"]``.
+        depth: With ``outline=True``, list only this many levels of the
+            tree, counted from each target's top level (``1``: the top level
+            alone).  Sizes and subsection counts still cover the levels
+            below.
+        fields: With ``outline=True``, the ``**Label.**`` names whose values
+            each line shows, in this order -- e.g. ``["Owner", "Due"]``.
+        where: With ``outline=True``, keep only sections whose labels have
+            these values: label -> one value or a list of values (any of
+            them); every label must match -- e.g. ``{"State": "open"}`` or
+            ``{"State": ["open", "blocked"]}``.  A budget-cut outline's hint
+            repeats ``fields`` and ``where``.
     """
     return _impl_read_doc(
         project_root,
@@ -435,6 +492,11 @@ def axiom_graph_read_doc(
         max_results=max_results,
         prefix=prefix,
         outline=outline,
+        tag=tag,
+        without_tag=without_tag,
+        depth=depth,
+        fields=fields,
+        where=where,
     )
 
 
@@ -634,7 +696,7 @@ def axiom_graph_patch_section(
 @_timed_tool
 def axiom_graph_add_section(
     project_root: str,
-    doc_id: str,
+    doc_id: str = "",
     section_id: str = "",
     heading: str = "",
     content: str | None = None,
@@ -649,16 +711,20 @@ def axiom_graph_add_section(
     sibling).  When ``parent_id`` is given, the section is added as a child
     of that parent section instead of at the top level.
 
-    Batch mode (``sections=[...]``) adds several sections with one write and
-    one re-index -- prefer it to N calls.  Items may nest under or follow
-    sections added earlier in the same list.  One invalid item fails the
-    whole call; nothing is written.  New sections come out with own status VERIFIED; link status unchanged.  A new
+    Batch mode (``sections=[...]``) adds several sections, across any number
+    of docs, with one write and one re-index per touched doc -- prefer it to
+    N calls.  An item names its doc with its own ``doc_id`` or takes the
+    top-level one.  Items may nest under or follow sections added earlier in
+    the same list.  One invalid item (unknown doc or parent, malformed, an
+    id its siblings already use) fails the whole call; nothing is written.  New sections come out with own status VERIFIED; link status unchanged.  A new
     section whose dot-path another section already spells (``b`` under
     ``a`` beside a flat ``a.b``) is refused.
 
     Args:
         project_root: Absolute path to the indexed project.
         doc_id: Full doc node ID, e.g. ``myproject::docs/architecture``.
+            Required for a single section; in batch mode, the doc of every
+            item that names none.
         section_id: Short slug for the new section (e.g. ``"new-section"``).
             Must be slug-safe (lowercase alphanumeric plus hyphens, no dots).
         heading: Heading text for the new section.
@@ -669,15 +735,18 @@ def axiom_graph_add_section(
             section is appended at the end.
         sections: Batch mode -- list of items with the single-call keys
             (``section_id``, ``heading``, optional ``content`` /
-            ``content_file``, ``parent_id``, ``after``).  Leave the
-            single-section parameters unset when using it.
+            ``content_file``, ``parent_id``, ``after``) plus an optional
+            ``doc_id`` naming the item's doc.  Leave the single-section
+            parameters unset when using it.
         content_file: Path to a UTF-8 file whose text becomes the content,
             instead of an inline ``content`` (not both).  Must resolve under
             the project root or the system temp directory.
 
     Returns:
-        ``Added ...`` plus one ``<dot-path>  content_hash: <sha256>`` line per
-        new section, or ``ERROR: ...``.
+        ``Added section '<id>' to <doc>`` plus its ``<dot-path>  content_hash:
+        <sha256>`` line; in batch mode ``Added N section(s) in M doc(s)`` plus
+        one ``<section id>  content_hash: <sha256>`` line per new section; or
+        ``ERROR: ...`` (a batch error names the item as ``sections[i]``).
     """
     return _impl_add_section(
         project_root, doc_id, section_id, heading, content, parent_id, after, sections, content_file
@@ -686,7 +755,7 @@ def axiom_graph_add_section(
 
 @_tool()
 @_timed_tool
-def axiom_graph_delete_section(project_root: str, section_id: str) -> str:
+def axiom_graph_delete_section(project_root: str, section_id: str = "", section_ids: list[str] | None = None) -> str:
     """Delete a section (and all nested children) from a DocJSON document.
 
     This is a destructive operation. The section is removed from the JSON
@@ -698,8 +767,19 @@ def axiom_graph_delete_section(project_root: str, section_id: str) -> str:
         section_id: Full qualified section ID, e.g.
             ``myproject::docs/architecture::database-layer`` or
             ``myproject::docs/architecture::database-layer.tables``.
+        section_ids: Batch mode -- full section ids from any docs, deleted in
+            one call: each id is checked against its doc as the earlier ids
+            left it (an id an earlier one already deleted, or nested under
+            one, is an error), then each touched doc is written once.  One
+            invalid id fails the whole call, named as ``section_ids[i]``;
+            nothing is written.  Leave ``section_id`` unset when using it.
+
+    Returns:
+        ``Deleted section '<dot-path>' from <doc>``; in batch mode ``Deleted N
+        section(s) in M doc(s)`` plus one line per deleted id; or
+        ``ERROR: ...``.
     """
-    return _impl_delete_section(project_root, section_id)
+    return _impl_delete_section(project_root, section_id, section_ids)
 
 
 @_tool()
@@ -716,7 +796,9 @@ def axiom_graph_add_link(
     Loads the section's JSON file, appends the link(s), writes the file back,
     and re-indexes once.  When ``node_ids`` is provided, all links are added
     in a single pass with one re-index -- much faster than calling this tool
-    N times.  ``links`` does the same across several sections of one doc.
+    N times.  ``links`` adds links to sections of any number of docs in one
+    call: every item is checked first, then each doc that gained a link is
+    written and re-indexed once.
 
     Adding a link does not verify the section.  A section whose ``links``
     already holds an entry without a usable node id (a hand edit such as
@@ -730,11 +812,13 @@ def axiom_graph_add_link(
         node_id: The code node ID to link to (single-link mode).
         node_ids: List of code node IDs to link to (batch mode).
             When provided, ``node_id`` is ignored.
-        links: Cross-section batch -- list of ``{"section_id", "node_id"}``
-            items, all sections of one doc; one write and one re-index.
-            Items spanning docs, or naming a missing section, fail the whole
-            call and nothing is written.  Leave ``section_id`` / ``node_id``
-            / ``node_ids`` unset when using it.
+        links: Batch mode -- list of ``{"section_id", "node_id"}`` items,
+            from any docs.  An unknown doc or section, or a malformed item,
+            fails the whole call naming it (``links[i]``) and nothing is
+            written; an existing link is skipped.  The reply is ``Added N
+            link(s) in M doc(s)`` then one ``<section id> -> <node id>``
+            line per new link.  Leave ``section_id`` / ``node_id`` /
+            ``node_ids`` unset when using it.
     """
     return _impl_add_link(project_root, section_id, node_id, node_ids, links)
 
@@ -743,9 +827,10 @@ def axiom_graph_add_link(
 @_timed_tool
 def axiom_graph_delete_link(
     project_root: str,
-    section_id: str,
+    section_id: str = "",
     node_id: str = "",
     node_ids: list[str] | None = None,
+    links: list[dict] | None = None,
 ) -> str:
     """Remove links from a doc section to code nodes.
 
@@ -762,8 +847,18 @@ def axiom_graph_delete_link(
         node_id: The code node ID to unlink (single-link mode).
         node_ids: List of code node IDs to unlink (batch mode).
             When provided, ``node_id`` is ignored.
+        links: Batch mode -- list of ``{"section_id", "node_id"}`` items,
+            from any docs (the shape ``axiom_graph_delete_doc`` prints for
+            the links it leaves dangling).  Every item is checked first,
+            then each doc that lost a link is written and re-indexed once;
+            an unknown doc or section, or a malformed item, fails the whole
+            call naming it (``links[i]``) and nothing is written.  The reply
+            is ``Removed N link(s) in M doc(s)`` then one ``<section id> ->
+            <node id>`` line per removed link and a ``Not found: ...`` line
+            for links that were not there.  Leave ``section_id`` /
+            ``node_id`` / ``node_ids`` unset when using it.
     """
-    return _impl_delete_link(project_root, section_id, node_id, node_ids)
+    return _impl_delete_link(project_root, section_id, node_id, node_ids, links)
 
 
 @_tool()
@@ -806,6 +901,12 @@ def axiom_graph_delete_doc(project_root: str, doc_id: str) -> str:
 
     This is a destructive operation. The JSON file is deleted from disk, and
     all DB rows (nodes, edges, sections, tags, FTS, history) are removed.
+
+    Links into the doc from other docs are kept, and their source sections
+    show BROKEN_LINK until the link is removed.  The reply lists them, one
+    ``source -> target`` line each, and ends with the
+    ``delete_link(links=[...])`` call that removes them all.  To see them
+    before deleting, call ``graph(node_id=<doc id>, direction="in")``.
 
     Args:
         project_root: Absolute path to the indexed project.
