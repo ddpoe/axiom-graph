@@ -76,7 +76,7 @@ def test_every_tool_first_line_is_a_short_gloss():
 
 @workflow(purpose="The guide tool returns the instructions block followed by one line per registered tool")
 def test_guide_tool_returns_instructions_plus_a_line_per_tool():
-    blocks = list(asyncio.run(mcp.call_tool("axiom_graph_guide", {})))
+    blocks = asyncio.run(mcp.call_tool("axiom_graph_guide", {})).content
     text = blocks[0].text
 
     assert text.startswith(build_instructions())

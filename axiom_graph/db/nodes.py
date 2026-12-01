@@ -783,6 +783,88 @@ def get_all_verifications_conn(conn: sqlite3.Connection) -> dict[str, dict]:
 
 
 # ---------------------------------------------------------------------------
+# Full-text rows (bulk only)
+# ---------------------------------------------------------------------------
+
+#: Ids per ``DELETE FROM node_fts WHERE id IN (...)`` statement: well within
+#: SQLite's bound-parameter limit, and one scan of the FTS table per chunk.
+FTS_DELETE_CHUNK = 500
+
+#: One full-text row: ``(id, level_1, level_2)``, the text ``node_fts`` mirrors.
+FtsRow = tuple[str, str | None, str | None]
+
+
+@task(
+    purpose="Delete the node_fts rows of a set of ids with one chunked IN-list DELETE per 500 ids, never one statement per id",
+    inputs="conn (open SQLite connection), node ids",
+    outputs="node_fts rows of those ids removed",
+    critical="FTS5 cannot index its id column, so every DELETE filtered on id scans the whole FTS table: the cost "
+    "is one scan per chunk, and a per-id statement would make a loop of N deletes quadratic",
+)
+def delete_fts_rows_conn(conn: sqlite3.Connection, node_ids: Iterable[str]) -> None:
+    """Remove the ``node_fts`` rows of *node_ids* in bulk.
+
+    ``node_fts`` is an FTS5 virtual table, and FTS5 cannot carry an index on a
+    column, so a ``DELETE ... WHERE id ...`` scans the whole table whatever its
+    filter.  Deleting per id therefore costs one full scan per id; this issues
+    one ``DELETE ... WHERE id IN (...)`` per :data:`FTS_DELETE_CHUNK` ids, one
+    scan per chunk.  Every ``node_fts`` delete by id in the package goes
+    through here or :func:`replace_fts_rows_conn`.
+
+    Args:
+        conn: Open SQLite connection.
+        node_ids: Ids whose full-text rows to remove; duplicates are ignored
+            and an empty iterable issues no statement.
+    """
+    ids = list(dict.fromkeys(node_ids))
+    for start in range(0, len(ids), FTS_DELETE_CHUNK):
+        chunk = ids[start : start + FTS_DELETE_CHUNK]
+        conn.execute(f"DELETE FROM node_fts WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+
+
+@task(
+    purpose="Replace the node_fts rows of a set of ids in bulk: the chunked IN-list delete of their old rows, then "
+    "one executemany insert of the new ones",
+    inputs="conn (open SQLite connection), (id, level_1, level_2) rows",
+    outputs="exactly one node_fts row per id, holding the given text",
+    critical="Never a statement per id: see delete_fts_rows_conn for why a per-id FTS delete is a full table scan",
+)
+def replace_fts_rows_conn(conn: sqlite3.Connection, rows: Iterable[FtsRow]) -> int:
+    """Replace the ``node_fts`` rows of the ids in *rows* with the text given.
+
+    The bulk form of the per-node delete-then-insert an upsert used to issue:
+    the old rows go in one chunked delete (:func:`delete_fts_rows_conn`) and
+    the new ones in one ``executemany``.  When an id appears more than once,
+    its last row wins, as a sequence of per-node rewrites would leave it.
+
+    Args:
+        conn: Open SQLite connection.
+        rows: ``(id, level_1, level_2)`` tuples; a ``None`` ``level_2`` is
+            stored as ``""``, as the ``nodes`` row stores it.
+
+    Returns:
+        The number of distinct ids written.
+    """
+    latest: dict[str, FtsRow] = {}
+    for node_id, level_1, level_2 in rows:
+        latest[node_id] = (node_id, level_1, level_2 or "")
+    if not latest:
+        return 0
+    delete_fts_rows_conn(conn, latest)
+    conn.executemany("INSERT INTO node_fts (id, level_1, level_2) VALUES (?, ?, ?)", list(latest.values()))
+    return len(latest)
+
+
+def _sync_fts_row(conn: sqlite3.Connection, node: AxiomNode, fts_rows: list[FtsRow] | None) -> None:
+    """Append *node*'s full-text row to *fts_rows*, or write it at once in bulk form when there is no buffer."""
+    row: FtsRow = (node.id, node.level_1, node.level_2 or "")
+    if fts_rows is not None:
+        fts_rows.append(row)
+    else:
+        replace_fts_rows_conn(conn, [row])
+
+
+# ---------------------------------------------------------------------------
 # Upsert node
 # ---------------------------------------------------------------------------
 
@@ -804,14 +886,16 @@ def upsert_node(
 
 @task(
     purpose="Compare code_hash/desc_hash against stored values, skip unchanged nodes, write history row on change; in discovery_only mode preserve staleness baseline while refreshing structural metadata",
-    inputs="conn (open SQLite connection), AxiomNode, discovery_only flag",
-    outputs="True if a content change occurred (new node or hash changed), False otherwise",
+    inputs="conn (open SQLite connection), AxiomNode, discovery_only flag, optional FTS row buffer",
+    outputs="True if a content change occurred (new node or hash changed), False otherwise; the node's FTS row "
+    "written, or appended to the caller's buffer for one bulk write",
 )
 def upsert_node_conn(
     conn: sqlite3.Connection,
     node: AxiomNode,
     discovery_only: bool = True,
     git_sha: str | None = None,
+    fts_rows: list[FtsRow] | None = None,
 ) -> bool:
     """Insert or replace a node using an existing connection.
 
@@ -827,12 +911,28 @@ def upsert_node_conn(
     a reliable proxy for tag change: a DocJSON envelope's ``level_2`` holds
     only the first 4000 characters of its file, and a tag-only section edit
     changes no section text at all.
+
+    A caller upserting many nodes passes *fts_rows*: the node's full-text row
+    is appended there instead of written, and the caller writes the whole
+    buffer once with :func:`replace_fts_rows_conn` before anything reads
+    ``node_fts``.  Without a buffer the row is written at once through the
+    same helper.  Either way no statement deletes a ``node_fts`` row by a
+    single id, which FTS5 can only do with a full scan of the table.
+
+    Args:
+        conn: Open SQLite connection.
+        node: The node to insert or update.
+        discovery_only: Preserve an existing node's staleness baseline.
+        git_sha: The SHA written into the history row of a content change.
+        fts_rows: Optional buffer collecting ``(id, level_1, level_2)`` rows
+            for one bulk FTS write by the caller.
     """
     口 = Step(
         step_num=1,
         name="Compare hashes against stored values",
         purpose="Fetch existing code_hash/desc_hash to determine if node is new, changed, or unchanged; for an existing node in "
-        "discovery_only mode, refresh structural metadata, resync tags on a set comparison, and resync FTS on text change",
+        "discovery_only mode, refresh structural metadata, resync tags on a set comparison, and on text change hand "
+        "the FTS row to the caller's buffer (or write it in bulk form when there is none)",
         critical="In discovery_only mode, existing code_hash/desc_hash are preserved — this is the core staleness invariant. "
         "Breaking this (e.g. overwriting hashes) silently resets the staleness baseline for all existing nodes. "
         "Tag resync is decided independently, by set comparison: stored text is not a proxy for tag change, and gating "
@@ -906,17 +1006,14 @@ def upsert_node_conn(
                     (node.id, tag),
                 )
         if text_changed:
-            conn.execute("DELETE FROM node_fts WHERE id = ?", (node.id,))
-            conn.execute(
-                "INSERT INTO node_fts (id, level_1, level_2) VALUES (?, ?, ?)",
-                (node.id, node.level_1, node.level_2 or ""),
-            )
+            _sync_fts_row(conn, node, fts_rows)
         return False  # no content change — staleness preserved
 
     口 = Step(
         step_num=2,
         name="Upsert node row with full hash reset",
-        purpose="Derive change_type, INSERT OR REPLACE node row, sync tags and FTS",
+        purpose="Derive change_type, INSERT OR REPLACE node row, sync tags, and hand the FTS row to the caller's buffer "
+        "(or write it in bulk form when there is none)",
     )
     change_type = _derive_change_type(old_code, old_desc, node.code_hash, node.desc_hash)
     if change_type is None:
@@ -949,12 +1046,8 @@ def upsert_node_conn(
             "INSERT OR IGNORE INTO tags (node_id, tag) VALUES (?, ?)",
             (node.id, tag),
         )
-    # sync FTS: delete old entry (if any) then insert fresh
-    conn.execute("DELETE FROM node_fts WHERE id = ?", (node.id,))
-    conn.execute(
-        "INSERT INTO node_fts (id, level_1, level_2) VALUES (?, ?, ?)",
-        (node.id, node.level_1, node.level_2 or ""),
-    )
+    # sync FTS: replace the old entry (if any) with a fresh one
+    _sync_fts_row(conn, node, fts_rows)
 
     口 = Step(
         step_num=3,
@@ -1362,7 +1455,7 @@ def delete_nodes_by_location(conn: sqlite3.Connection, location: str, git_sha: s
         critical="Inbound documents edges from surviving sources are kept so find_broken_links() flags the source on the next check (flag-don't-drop)",
     )
     conn.execute(f"DELETE FROM tags WHERE node_id IN ({ph})", node_ids)
-    conn.execute(f"DELETE FROM node_fts WHERE id IN ({ph})", node_ids)
+    delete_fts_rows_conn(conn, node_ids)
     conn.execute(f"DELETE FROM node_history WHERE node_id IN ({ph}) AND preserved = 0", node_ids)
     conn.execute(f"DELETE FROM node_verification WHERE node_id IN ({ph})", node_ids)
     conn.execute(
@@ -1402,8 +1495,16 @@ def delete_node_by_id(
     conn: sqlite3.Connection,
     node_id: str,
     reason_meta: dict | None = None,
+    fts_ids: list[str] | None = None,
 ) -> None:
     """Cascade-delete a single node by its ID.
+
+    A caller deleting many nodes in a loop passes *fts_ids*: the node's id is
+    appended there instead of its ``node_fts`` row being deleted, and the
+    caller removes them all at once with :func:`delete_fts_rows_conn` before
+    anything reads ``node_fts``.  Without a buffer the row goes at once
+    through the same helper.  A per-id ``node_fts`` delete is a full scan of
+    the FTS table, so a loop of them grows with the table size.
 
     Same cascade as ``delete_nodes_by_location`` but targeted at one node:
     inserts a preserved DELETED history row, records LINK_REMOVED for edges,
@@ -1420,6 +1521,8 @@ def delete_node_by_id(
         reason_meta: Optional dict merged into the DELETED history row's meta
             (e.g. ``{"actor": "agent", "reason": "..."}``).
             Defaults to ``{"actor": "system"}`` when not provided.
+        fts_ids: Optional buffer collecting the ids whose ``node_fts`` rows
+            the caller deletes in bulk afterwards.
     """
     row = conn.execute(
         "SELECT id, node_type, subtype, title, location FROM nodes WHERE id = ?",
@@ -1481,7 +1584,10 @@ def delete_node_by_id(
         )
 
     conn.execute("DELETE FROM tags WHERE node_id = ?", (node_id,))
-    conn.execute("DELETE FROM node_fts WHERE id = ?", (node_id,))
+    if fts_ids is not None:
+        fts_ids.append(node_id)
+    else:
+        delete_fts_rows_conn(conn, [node_id])
     conn.execute("DELETE FROM node_history WHERE node_id = ? AND preserved = 0", (node_id,))
     conn.execute("DELETE FROM node_verification WHERE node_id = ?", (node_id,))
     conn.execute(
@@ -1609,6 +1715,11 @@ __all__ = [
     # Hash re-stamping
     "get_doc_hash_rows_conn",
     "restamp_hashes_conn",
+    # Full-text rows (bulk only)
+    "FTS_DELETE_CHUNK",
+    "FtsRow",
+    "delete_fts_rows_conn",
+    "replace_fts_rows_conn",
     # Upsert
     "upsert_node",
     "upsert_node_conn",

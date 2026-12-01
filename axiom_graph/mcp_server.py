@@ -14,43 +14,21 @@ over its own module-level ``mcp`` and would ignore the patch otherwise.
 
 from __future__ import annotations
 
-import logging
-import logging.handlers
-import os
-import sys
-from pathlib import Path
-
 from axiom_graph.mcp.server import *  # noqa: F401,F403
 from axiom_graph.mcp.server import mcp  # noqa: F401
 from axiom_graph.mcp._helpers import _timed_tool  # noqa: F401
+from axiom_graph.mcp.log_setup import configure_mcp_logging
 
 
 def run() -> None:
     """Start the MCP server (stdio transport).
 
-    Body duplicated from ``axiom_graph.mcp.server.run`` so module-level
+    Same body as ``axiom_graph.mcp.server.run``, defined here so module-level
     ``patch.object(axiom_graph.mcp_server, "mcp", ...)`` affects the
-    mcp reference used here.
+    mcp reference used here.  The logging setup is the one both share,
+    :func:`axiom_graph.mcp.log_setup.configure_mcp_logging`.
     """
-    level_name = os.environ.get("AXIOM_GRAPH_LOG_LEVEL", "INFO").upper()
-    level = getattr(logging, level_name, logging.INFO)
-    fmt = "%(asctime)s %(name)s %(levelname)s %(message)s"
-    logging.basicConfig(
-        stream=sys.stderr,
-        level=level,
-        format=fmt,
-    )
-    log_file = os.environ.get("AXIOM_GRAPH_LOG_FILE")
-    if log_file:
-        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.handlers.RotatingFileHandler(
-            log_file,
-            maxBytes=5 * 1024 * 1024,
-            backupCount=2,
-        )
-        file_handler.setLevel(level)
-        file_handler.setFormatter(logging.Formatter(fmt))
-        logging.getLogger().addHandler(file_handler)
+    configure_mcp_logging()
     mcp.run(transport="stdio")
 
 

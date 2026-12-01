@@ -41,7 +41,7 @@ from axiom_graph.db._core import (
     _row_to_node,
 )
 from axiom_graph.db.edges import _migrate_edges
-from axiom_graph.db.nodes import rekey_verification_targets_conn
+from axiom_graph.db.nodes import FtsRow, delete_fts_rows_conn, rekey_verification_targets_conn, replace_fts_rows_conn
 
 if TYPE_CHECKING:
     from axiom_graph.index.link_maintenance import LinkPatchResult
@@ -214,12 +214,20 @@ def delete_doc_by_id(
     doc_id: str,
     reason_meta: dict | None = None,
     section_sep: str = DOCJSON_SECTION_SEP,
+    fts_ids: list[str] | None = None,
 ) -> None:
     """Delete a doc and all related rows (sections, nodes, edges, tags, FTS, history).
 
     Inserts preserved DELETED history rows so ghost nodes survive in the
     since filter.  Takes an open connection so it can be batched in a
     transaction.
+
+    A caller deleting many docs in a loop passes *fts_ids*: the doc's and its
+    sections' ids are appended there instead of their ``node_fts`` rows being
+    deleted, and the caller removes them all at once with
+    :func:`~axiom_graph.db.nodes.delete_fts_rows_conn` before anything reads
+    ``node_fts``.  Without a buffer the rows go at once through that helper.
+    Either way a doc costs no per-doc scan of the FTS table in a batch.
 
     Inbound ``documents`` edges from surviving sources (other docs' sections
     that link to this doc or its sections) are kept with no LINK_REMOVED
@@ -236,6 +244,8 @@ def delete_doc_by_id(
             ``::`` for DocJSON dot-paths, ``#`` for Markdown H2 slugs.  With
             the wrong separator the envelope is retired and its sections are
             left behind pointing at an identity that no longer exists.
+        fts_ids: Optional buffer collecting the ids whose ``node_fts`` rows
+            the caller deletes in bulk.
     """
     口 = Step(
         step_num=1,
@@ -313,11 +323,14 @@ def delete_doc_by_id(
         口 = Step(
             step_num=2,
             name="Cascade-delete tags, FTS, verification, edges",
-            purpose="Remove dependent rows from tags, FTS, non-preserved history, verification, and edges tables",
+            purpose="Remove dependent rows from tags, FTS, non-preserved history, verification, and edges tables; with an fts_ids buffer the FTS ids are collected for the caller's single bulk delete instead",
             critical="Inbound documents edges from surviving sources are kept so find_broken_links() flags the source on the next check (flag-don't-drop)",
         )
         conn.execute(f"DELETE FROM tags WHERE node_id IN ({ph})", node_ids)
-        conn.execute(f"DELETE FROM node_fts WHERE id IN ({ph})", node_ids)
+        if fts_ids is not None:
+            fts_ids.extend(node_ids)
+        else:
+            delete_fts_rows_conn(conn, node_ids)
         conn.execute(f"DELETE FROM node_history WHERE node_id IN ({ph}) AND preserved = 0", node_ids)
         conn.execute(f"DELETE FROM node_verification WHERE node_id IN ({ph})", node_ids)
         conn.execute(
@@ -529,6 +542,7 @@ def rekey_doc_identity(
 
     envelope_cloned = False
     sections_cloned = 0
+    fts_rows: list[FtsRow] = []
     for old_node_id, new_node_id, is_section in pairs:
         rekey_verification_targets_conn(conn, old_node_id, new_node_id)
         row = conn.execute("SELECT * FROM nodes WHERE id = ?", (old_node_id,)).fetchone()
@@ -549,11 +563,10 @@ def rekey_doc_identity(
             "INSERT OR IGNORE INTO tags (node_id, tag) SELECT ?, tag FROM tags WHERE node_id = ?",
             (new_node_id, old_node_id),
         )
-        conn.execute("DELETE FROM node_fts WHERE id = ?", (new_node_id,))
-        conn.execute(
-            "INSERT INTO node_fts (id, level_1, level_2) SELECT ?, level_1, level_2 FROM node_fts WHERE id = ?",
-            (new_node_id, old_node_id),
-        )
+        # node_fts mirrors the nodes row's text, so the clone's FTS row is
+        # read from the row just copied, and written with the others in bulk.
+        fts_rows.append((new_node_id, row["level_1"], row["level_2"] or ""))
+    replace_fts_rows_conn(conn, fts_rows)
 
     doc_row = conn.execute("SELECT * FROM docs WHERE id = ?", (old_id,)).fetchone()
     if doc_row is not None:

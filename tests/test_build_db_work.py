@@ -22,12 +22,13 @@ from axiom_graph.db.edges import upsert_edge_conn, upsert_edges_conn
 from axiom_graph.models import AxiomEdge
 from axiom_graph.db.docs import distinct_locations_conn, get_section_doc_id_map, get_section_statuses_under_docs_conn
 from axiom_graph.db.files import deleted_node_ids_since_conn, max_deletion_log_id_conn, read_journal_conn
-from axiom_graph.db.nodes import get_liveness_rows_conn
+from axiom_graph.db.nodes import get_liveness_rows_conn, replace_fts_rows_conn
 from axiom_graph.db.staleness import unflagged_dangling_sources_conn
 from axiom_graph.index import annotation_findings, builder
 from axiom_graph.index.staleness import count_broken_link_sources, find_broken_links
 from axiom_graph.scanners import module_scanner
 from axiom_graph.lifecycle.api import build_index, compute_check_summary
+from axiom_graph.query.api import search_nodes
 from tests.fixtures import whole_read_oracles
 from tests.fixtures.full_recompute import assert_matches_full_recompute
 
@@ -530,6 +531,211 @@ def test_b4_reads_do_not_grow_with_unrelated_nodes_and_links(tmp_path: Path) -> 
     assert [f["message"] for f in results[10]] == [f["message"] for f in results[2000]]
     assert len(results[10]) == 2  # g resolves through the re-export to an undecorated node; h names nothing
     assert counts[10] == counts[2000]
+
+
+def _many_functions(root: Path, words: list[str]) -> None:
+    """Write ``pkg/many.py``: one function per entry of *words*, its docstring naming that word."""
+    body = "".join(
+        f'def fn{i}():\n    """Topic {word} number {i}."""\n    return {i}\n\n\n' for i, word in enumerate(words)
+    )
+    (root / "pkg" / "many.py").write_text(body, encoding="utf-8")
+
+
+def _fts_ids(db_path: Path, phrase: str) -> set[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return {r[0] for r in conn.execute("SELECT id FROM node_fts WHERE node_fts MATCH ?", (phrase,))}
+    finally:
+        conn.close()
+
+
+def test_the_bulk_fts_replace_deletes_per_chunk_and_keeps_one_row_per_id(tmp_path: Path) -> None:
+    """1,201 ids are replaced with one IN-list delete per 500 ids; a repeated id keeps its last text."""
+    conn = _index(tmp_path / "f.db")
+    conn.executemany(
+        "INSERT INTO node_fts (id, level_1, level_2) VALUES (?, ?, ?)",
+        [(f"p::n{i}", "old", "") for i in range(1201)] + [("p::other", "other", "")],
+    )
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    rows = [(f"p::n{i}", "new", None) for i in range(1201)] + [("p::n0", "last", "x")]
+    assert replace_fts_rows_conn(conn, rows) == 1201
+    conn.set_trace_callback(None)
+    deletes = [s for s in statements if s.upper().startswith("DELETE FROM NODE_FTS")]
+    assert len(deletes) == 3
+    assert all(" IN (" in s for s in deletes)
+    stored = dict(conn.execute("SELECT id, level_1 FROM node_fts").fetchall())
+    assert len(stored) == 1202
+    assert stored["p::n0"] == "last" and stored["p::n1200"] == "new" and stored["p::other"] == "other"
+    assert replace_fts_rows_conn(conn, []) == 0
+    conn.close()
+
+
+@workflow(
+    purpose="A build's full-text deletes do not grow with the number of nodes it rewrites, and search sees the new text"
+)
+def test_fts_deletes_do_not_grow_with_rewritten_nodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    total = 20
+    db_path = _project(tmp_path)
+    _many_functions(tmp_path, ["alpha"] * total)
+    for _ in range(3):
+        if build_index(db_path, tmp_path).files_scanned == 0:
+            break
+    ids = [f"proj::pkg.many::fn{i}" for i in range(total)]
+    assert _fts_ids(db_path, "alpha") == set(ids)
+    deletes = {}
+    for rewritten, words in ((5, ["bravo"] * 5 + ["alpha"] * (total - 5)), (total, ["charlie"] * total)):
+        _many_functions(tmp_path, words)
+        with _counting(monkeypatch) as seen:
+            assert build_index(db_path, tmp_path).files_scanned == 1
+        deletes[rewritten] = [s for s in seen["statements"] if s.lstrip().upper().startswith("DELETE FROM NODE_FTS")]
+        for word in ("alpha", "bravo", "charlie"):
+            assert _fts_ids(db_path, word) == {ids[i] for i, w in enumerate(words) if w == word}
+    assert len(deletes[5]) == len(deletes[total]) >= 1
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT id FROM node_fts GROUP BY id HAVING COUNT(*) > 1").fetchall() == []
+    conn.close()
+    assert "proj::pkg.many::fn7" in search_nodes(db_path, "charlie", max_results=50)
+    assert "proj::pkg.many::fn7" not in search_nodes(db_path, "alpha", max_results=50)
+    assert_matches_full_recompute(db_path, tmp_path)
+
+
+def _fts_deletes(statements: list[str]) -> list[str]:
+    return [s for s in statements if s.lstrip().upper().startswith("DELETE FROM NODE_FTS")]
+
+
+def _section_fts_ids(db_path: Path, phrase: str) -> set[str]:
+    """The sections of ``docs/nest`` whose full-text row matches *phrase* (the doc's own row is left out)."""
+    return _fts_ids(db_path, phrase) - {"proj::docs/nest"}
+
+
+def _nested_doc(children: int) -> dict:
+    """A doc whose section ``p`` (about alpha) holds *children* subsections (about bravo)."""
+    kids = [{"id": f"c{i}", "heading": f"C{i}", "content": f"Bravo child {i}."} for i in range(children)]
+    return {
+        "id": "nest",
+        "title": "Nest",
+        "sections": [
+            {"id": "p", "heading": "P", "content": "Alpha parent.", "sections": kids},
+            {"id": "other", "heading": "Other", "content": "Charlie sibling."},
+        ],
+    }
+
+
+@workflow(
+    purpose="A section rename that cascades to its children issues the same full-text deletes for one child or three, "
+    "and search finds the sections under their new ids only"
+)
+def test_a_cascaded_section_rename_keeps_fts_work_constant_and_searchable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from axiom_graph.docjson.api import axiom_graph_update_section, axiom_graph_write_doc
+
+    deletes = {}
+    for children in (1, 3):
+        root = tmp_path / f"r{children}"
+        root.mkdir()
+        db_path = _project(root)
+        build_index(db_path, root)
+        assert "Wrote" in axiom_graph_write_doc(str(root), _nested_doc(children))
+        old = {"proj::docs/nest::p"} | {f"proj::docs/nest::p.c{i}" for i in range(children)}
+        assert _section_fts_ids(db_path, "bravo") | _section_fts_ids(db_path, "alpha") == old
+        with _counting(monkeypatch) as seen:
+            assert "Updated" in axiom_graph_update_section(str(root), "proj::docs/nest::p", new_id="q")
+        deletes[children] = _fts_deletes(seen["statements"])
+        assert _section_fts_ids(db_path, "alpha") == {"proj::docs/nest::q"}
+        assert _section_fts_ids(db_path, "bravo") == {f"proj::docs/nest::q.c{i}" for i in range(children)}
+        assert _section_fts_ids(db_path, "charlie") == {"proj::docs/nest::other"}
+        conn = sqlite3.connect(db_path)
+        assert conn.execute("SELECT id FROM node_fts GROUP BY id HAVING COUNT(*) > 1").fetchall() == []
+        conn.close()
+        hits = search_nodes(db_path, "bravo", max_results=50)
+        assert "proj::docs/nest::q.c0" in hits and "proj::docs/nest::p.c0" not in hits
+    assert len(deletes[1]) == len(deletes[3]) >= 1
+
+
+@workflow(
+    purpose="Purging several removed nodes in one call issues the same full-text deletes as purging one, "
+    "keeps each node's DELETED history, and leaves them out of search"
+)
+def test_a_multi_node_purge_keeps_fts_work_constant_and_unsearchable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from axiom_graph.lifecycle.api import purge_nodes
+
+    total = 6
+    deletes = {}
+    for removed in (1, 3):
+        root = tmp_path / f"p{removed}"
+        root.mkdir()
+        db_path = _project(root)
+        _many_functions(root, ["delta"] * total)
+        for _ in range(3):
+            if build_index(db_path, root).files_scanned == 0:
+                break
+        ids = [f"proj::pkg.many::fn{i}" for i in range(total)]
+        kept, gone = ids[: total - removed], ids[total - removed :]
+        body = "".join(
+            f'def fn{i}():\n    """Topic delta number {i}."""\n    return {i}\n\n\n' for i in range(len(kept))
+        )
+        (root / "pkg" / "many.py").write_text(body, encoding="utf-8")
+        build_index(db_path, root)
+        assert _fts_ids(db_path, "delta") == set(ids)
+        with _counting(monkeypatch) as seen:
+            results = purge_nodes(db_path, root, gone, "removed", actor="agent")
+        assert [r.purged for r in results] == [True] * removed
+        deletes[removed] = _fts_deletes(seen["statements"])
+        assert _fts_ids(db_path, "delta") == set(kept)
+        conn = sqlite3.connect(db_path)
+        purged_history = {
+            r[0]
+            for r in conn.execute(
+                f"SELECT node_id FROM node_history WHERE change_type = 'DELETED' AND node_id IN ({', '.join('?' * removed)})",
+                gone,
+            )
+        }
+        conn.close()
+        assert purged_history == set(gone)
+        assert gone[0] not in search_nodes(db_path, "delta", max_results=50)
+    assert len(deletes[1]) == len(deletes[3]) >= 1
+
+
+@workflow(
+    purpose="Purging several removed docs in one call issues the same full-text deletes as purging one, and leaves "
+    "their sections out of search"
+)
+def test_a_multi_doc_purge_keeps_fts_work_constant_and_unsearchable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from axiom_graph.docjson.api import axiom_graph_write_doc
+    from axiom_graph.index import db
+    from axiom_graph.index.staleness import record_staleness
+    from axiom_graph.lifecycle.api import purge_nodes
+
+    deletes = {}
+    for removed in (1, 3):
+        root = tmp_path / f"d{removed}"
+        root.mkdir()
+        db_path = _project(root)
+        build_index(db_path, root)
+        doc_ids = [f"proj::docs/gone{i}" for i in range(removed)]
+        for i in range(removed):
+            doc = {
+                "id": f"gone{i}",
+                "title": f"Gone {i}",
+                "sections": [{"id": "s", "heading": "S", "content": "Echo."}],
+            }
+            assert "Wrote" in axiom_graph_write_doc(str(root), doc)
+        assert {f"{d}::s" for d in doc_ids} <= _fts_ids(db_path, "echo")
+        for i in range(removed):
+            (root / "docs" / f"gone{i}.docjson").unlink()
+        record_staleness(db_path, root, db.all_nodes(db_path))
+        with _counting(monkeypatch) as seen:
+            results = purge_nodes(db_path, root, doc_ids, "removed", actor="agent")
+        assert [r.purged for r in results] == [True] * removed
+        deletes[removed] = _fts_deletes(seen["statements"])
+        assert not _fts_ids(db_path, "echo") & ({f"{d}::s" for d in doc_ids} | set(doc_ids))
+    assert len(deletes[1]) == len(deletes[3]) >= 1
 
 
 @workflow(purpose="A no-change build reads no node or link table in full beyond the accepted per-file and status reads")

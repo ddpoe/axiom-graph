@@ -453,6 +453,8 @@ def get_old_body(
     old_path: str,
     start_line: int | None,
     end_line: int | None,
+    *,
+    blob_cache: dict[tuple[str, str], str | None] | None = None,
 ) -> str | None:
     """Return the body text of a node at a past commit, sliced to its lines.
 
@@ -465,12 +467,21 @@ def get_old_body(
         old_path: Repo-relative path of the file at that commit.
         start_line: 1-based first line of the node (or ``None`` for whole file).
         end_line: 1-based last line of the node (inclusive).
+        blob_cache: Optional dict the caller keeps for one run, keyed
+            ``(sha, path)``: a blob read once (or found unreachable once) is
+            served from it after.
 
     Returns:
         The sliced body text, or ``None`` if the blob is unreachable.
     """
     git_path = old_path.replace("\\", "/")
-    raw = _run_git(["show", f"{git_sha}:{git_path}"], project_root)
+    key = (git_sha, git_path)
+    if blob_cache is not None and key in blob_cache:
+        raw = blob_cache[key]
+    else:
+        raw = _run_git(["show", f"{git_sha}:{git_path}"], project_root)
+        if blob_cache is not None:
+            blob_cache[key] = raw
     if raw is None:
         return None
     if start_line is None or end_line is None:

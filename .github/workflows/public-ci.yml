@@ -1,13 +1,24 @@
 name: public CI
 
 # Runs against the SHIPPED public tree only (no docs/, no dev tooling), so it proves the
-# public mirror is self-contained. On the dev repo it fires when the orphan `public`
-# preview branch is pushed; on the public mirror it fires on contributor pull requests.
-# It deliberately does NOT trigger on dev `master` (the full `ci.yml` covers that).
+# public mirror is self-contained. Where it fires:
+#   - on the public repo, a push to a ci/** branch: `scripts/sync_public_mirror.py ci`
+#     pushes the release's tree to ci/<version>, and this run (Linux, Windows, macOS) is
+#     the release's test. The public repo's Actions minutes are free.
+#   - on the public repo, contributor pull requests and manual runs.
+#   - on the dev repo, the orphan `public` preview branch (Linux only there: the dev
+#     repo's minutes are billed, so the Windows and macOS jobs run on the public repo only).
+# It deliberately does NOT trigger on master (the dev repo's ci.yml covers dev master; the
+# public master only receives releases that already ran here on ci/<version>).
 on:
   push:
-    branches: [public]
+    branches: [public, "ci/**"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint:
@@ -25,16 +36,12 @@ jobs:
       - run: ruff format --check .
 
   test:
+    name: test (ubuntu-latest, ${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
         python: ["3.10", "3.11", "3.12", "3.13"]
-        include:
-          - { os: windows-latest, python: "3.10" }
-          - { os: windows-latest, python: "3.13" }
-          - { os: macos-latest, python: "3.13" }
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -45,7 +52,73 @@ jobs:
           pip install poetry
           poetry install --no-interaction --extras "viz js"
       - name: Run tests
-        run: poetry run pytest -q
+        # Four workers: the public repo's Linux runner has four CPUs.
+        run: poetry run pytest -q -n 4
+
+  test-windows:
+    # One Windows runner takes well over a quarter of an hour, so the suite is split
+    # across two (AXIOM_GRAPH_TEST_SHARD, tests/conftest.py), each with four workers.
+    # Public repo only: the dev repo bills Windows minutes at twice the Linux rate.
+    name: test (windows-latest, ${{ matrix.python }}, shard ${{ matrix.shard }} of 2)
+    if: github.repository == 'ddpoe/axiom-graph'
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+        shard: [1, 2]
+    runs-on: windows-latest
+    env:
+      AXIOM_GRAPH_TEST_SHARD: ${{ matrix.shard }}/2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stop Defender scanning the files the tests write
+        # Real-time scanning of every file the tests create (git repositories,
+        # indexes) slows the suite. The runner is thrown away after the job.
+        continue-on-error: true
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+      - name: Put the temp folder on the runner's work drive
+        # RUNNER_TEMP is on D:, beside the checkout; the default temp folder is
+        # on C:, the slower drive, under a longer path.
+        shell: pwsh
+        run: |
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "${{ matrix.python }}"
+      - name: Install dependencies
+        run: |
+          pip install poetry
+          poetry install --no-interaction --extras "viz js"
+      - name: Run tests
+        # Four workers per runner: the tests mostly wait on git and the filesystem.
+        run: poetry run pytest -q -n 4
+
+  test-macos:
+    # Split across two runners (AXIOM_GRAPH_TEST_SHARD), three workers each: the
+    # runner has three CPUs. Public repo only: the dev repo bills macOS minutes at
+    # ten times the Linux rate, and its macOS runners are often not available.
+    name: test (macos-latest, 3.13, shard ${{ matrix.shard }} of 2)
+    if: github.repository == 'ddpoe/axiom-graph'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: macos-latest
+    env:
+      AXIOM_GRAPH_TEST_SHARD: ${{ matrix.shard }}/2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: |
+          pip install poetry
+          poetry install --no-interaction --extras "viz js"
+      - name: Run tests
+        run: poetry run pytest -q -n 3
 
   ts-build:
     runs-on: ubuntu-latest

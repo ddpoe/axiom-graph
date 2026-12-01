@@ -39,6 +39,8 @@ import sys
 
 import click
 
+from axiom_graph.index.phase_log import QuietPhases
+
 logger = logging.getLogger(__name__)
 
 # Ensure UTF-8 output on Windows terminals that default to cp1252
@@ -92,13 +94,18 @@ def main() -> None:
     """Axiom-graph -- project knowledge indexer for AI agents."""
     level_name = os.environ.get("AXIOM_GRAPH_LOG_LEVEL", "INFO").upper()
     level = getattr(logging, level_name, logging.INFO)
+    # A build's per-phase start and done lines belong in the MCP log, not on a
+    # terminal: they show here only at DEBUG.  A failed phase still shows.
+    handler = logging.StreamHandler(sys.stderr)
+    if level > logging.DEBUG:
+        handler.addFilter(QuietPhases())
     logging.basicConfig(
-        stream=sys.stderr,
+        handlers=[handler],
         level=level,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
     # Suppress noisy third-party loggers
-    for _name in ("httpx", "httpcore"):
+    for _name in ("httpx", "httpcore", "httpx2", "httpcore2"):
         logging.getLogger(_name).setLevel(logging.WARNING)
 
 

@@ -3,7 +3,7 @@
 One source, two renderings:
 
 - :func:`build_instructions` -- the resident block passed to
-  ``FastMCP(instructions=...)``.  Clients that honour server instructions put
+  ``MCPServer(instructions=...)``.  Clients that honour server instructions put
   it in the agent's context from the first turn.  Claude Code cuts server
   instructions at 2,048 characters, so the block names each tool without a
   gloss.

@@ -282,6 +282,25 @@ class PairRecorder:
         self.files_parsed += 1
         return compute_current_hashes(node, self._root)
 
+    def file_hashes(self, conn, location: str) -> dict[str, Hashes]:
+        """Return the current hashes of every indexed node at *location*, from the file's one parse.
+
+        The parse is shared with the recorder's own reads, so a caller that
+        hashes linked code (the doc stamp check) and then verifies against
+        it reads each file once.
+
+        Args:
+            conn: Open connection to the index (the caller's transaction).
+            location: Repo-relative file path.
+
+        Returns:
+            Node id -> ``(code_hash, desc_hash)`` for the nodes the parse
+            located; empty when the file is missing.
+        """
+        self._conn = conn
+        self._load_files({location})
+        return self._file_hashes.get(location, {})
+
     # -- loaders (batched) ---------------------------------------------------
 
     def _load_locations(self, node_ids) -> None:

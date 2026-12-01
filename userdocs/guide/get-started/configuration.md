@@ -1,4 +1,4 @@
-<!-- generated from axiom_graph::docs/consumer/get-started/configuration @ 74bc00ade0e0; do not edit -->
+<!-- generated from axiom_graph::docs/consumer/get-started/configuration @ bde8ceeb2b02; do not edit -->
 
 # Configuration
 
@@ -229,7 +229,8 @@ Logging is set with environment variables, not in `axiom-graph.toml`. Logs go to
 | Variable | Default | Meaning |
 |---|---|---|
 | `AXIOM_GRAPH_LOG_LEVEL` | `INFO` | Log level for the CLI and the MCP server: `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. `DEBUG` also logs every SQL statement. |
-| `AXIOM_GRAPH_LOG_FILE` | none | MCP server only. Also writes logs to this file, which rotates at 5 MB and keeps two old files. |
+| `AXIOM_GRAPH_LOG_FILE` | none | MCP server only. Also writes logs to this file, which rotates at 5 MB and keeps two old files. The stack dump of a slow tool call goes here when it is set. |
+| `AXIOM_GRAPH_TOOL_WATCHDOG_SECONDS` | `60` | MCP server only. A tool call still running after this many seconds logs a warning and a stack dump of every thread. `0` turns it off. |
 
 To see what the MCP server is doing, set both in the server's environment; [Connect your agent](connect-your-agent.md) shows where.
 

@@ -448,16 +448,25 @@ def refresh_staleness(
 
     Returns:
         :class:`RefreshResult`.
+
+    Logs ``staleness refresh: start`` at INFO on entry, before any walk, and
+    one ``staleness refresh: <mode> done in N.NNNs`` line when it returns.
     """
+    seeds = set(seed_node_ids)
+    forced = set(seed_locations)
+    logger.info(
+        "staleness refresh: start (%s%s, %d seed node(s), %d seed file(s))",
+        "discovery" if discover else "cone",
+        ", full requested" if full else "",
+        len(seeds),
+        len(forced),
+    )
     project_root = Path(project_root).resolve()
 
     def healed(result: RefreshResult) -> RefreshResult:
         if not heal_older:
             return result
         return _heal_older_scheme_baselines(db_path, project_root, result, transitive_tags, frozen_tags)
-
-    seeds = set(seed_node_ids)
-    forced = set(seed_locations)
 
     口 = Step(
         step_num=1,

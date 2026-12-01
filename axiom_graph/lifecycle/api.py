@@ -2337,6 +2337,9 @@ def purge_nodes(
 
     results: list[PurgeResult] = []
     with db._connect(db_path) as conn:
+        # Purged nodes' full-text rows go in one bulk delete after the loop:
+        # a per-id node_fts delete is a full scan of the FTS table.
+        purged_fts_ids: list[str] = []
         for nid in node_ids:
             row = conn.execute(
                 "SELECT id, node_type, subtype, location, own_status FROM nodes WHERE id = ?",
@@ -2359,12 +2362,13 @@ def purge_nodes(
             reason_meta = {"actor": actor, "reason": reason}
             is_doc = conn.execute("SELECT 1 FROM docs WHERE id = ?", (nid,)).fetchone() is not None
             if is_doc:
-                db.delete_doc_by_id(conn, nid, reason_meta=reason_meta)
+                db.delete_doc_by_id(conn, nid, reason_meta=reason_meta, fts_ids=purged_fts_ids)
             else:
-                db.delete_node_by_id(conn, nid, reason_meta=reason_meta)
+                db.delete_node_by_id(conn, nid, reason_meta=reason_meta, fts_ids=purged_fts_ids)
             if row["subtype"] in _ANCHOR_SUBTYPES and row["location"]:
                 db.clear_location_file_mtime_conn(conn, row["location"])
             results.append(PurgeResult(node_id=nid, purged=True))
+        db.delete_fts_rows_conn(conn, purged_fts_ids)
     return results
 
 

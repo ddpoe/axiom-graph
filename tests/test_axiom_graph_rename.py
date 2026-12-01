@@ -52,10 +52,10 @@ def test_us1_cortex_import_fails():
 
 
 def test_us3_mcp_tools_all_axiom_graph_prefixed():
-    """FastMCP registers tools all named axiom_graph_*; zero cortex_*."""
+    """MCPServer registers tools all named axiom_graph_*; zero cortex_*."""
     import axiom_graph.mcp_server as ms
 
-    # FastMCP exposes registered tools via _tool_manager
+    # MCPServer exposes registered tools via _tool_manager
     tm = ms.mcp._tool_manager  # type: ignore[attr-defined]
     tools = list(tm._tools.keys())
     assert tools, "Expected at least one registered tool"

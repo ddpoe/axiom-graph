@@ -18,10 +18,24 @@ adapter methods isolate everything domain-specific:
 2. ``old_body(lost)``    -- retrieve the prior body text for a lost node.
 3. ``apply(old, new)``   -- migrate history/edges + write ``RENAMED`` status.
 
-Only the **code** adapter (:class:`CodeRenameAdapter`) is implemented in v1.
-The DocJSON prose adapter is deferred and gated on ADR-021 (decision D-4); the
-seam exists and is exercised by the code adapter so the prose adapter drops in
-later without restructuring the core.
+What a body is depends on the node.  A code node with a line range is its
+slice of the file (the old slice read from ``git show``, one blob read per
+``(sha, path)`` per run); a code module is its whole file.  A node that is not
+a slice of its file -- a DocJSON section or doc envelope, a Markdown doc or
+section, a config node (see :func:`own_text_of`) -- is scored on its own
+indexed text, ``level_1`` and ``level_2``: the lost side from its stored row,
+the found side from the fresh scan.  Such nodes never read the file or git, so
+sections of one doc file score on their own text, not on the shared file.
+
+A pair where either body is over :data:`BODY_CAP_CHARS` is never char-ratio
+scored.  A lost node left unmatched after losing a candidate to the cap gets a
+:class:`ScoringSkipped` record with reason ``body_cap``, and its scope counts
+as degraded.
+
+Only the **code** adapter (:class:`CodeRenameAdapter`) is implemented: doc
+nodes go through it too, scored against ``code_threshold``.  A DocJSON prose
+adapter and ``prose_threshold`` remain deferred; the seam exists so a prose
+adapter drops in later without restructuring the core.
 """
 
 from __future__ import annotations
@@ -34,6 +48,38 @@ from typing import Protocol
 
 logger = logging.getLogger(__name__)
 
+#: Largest body, in characters, the matcher similarity-scores.  A pair where
+#: either body is longer is never char-ratio scored: ``SequenceMatcher`` cost
+#: grows faster than linearly, about 0.6 s for one pair of similar 32,000-char
+#: Python bodies and far more for dissimilar or larger ones.  Such a pair
+#: still matches on exact ``code_hash``; a lost node left unmatched after
+#: losing a candidate to the cap is reported as ``body_cap``.
+BODY_CAP_CHARS = 32_000
+
+#: Scanner ``source`` values whose nodes are scored on their own indexed text:
+#: DocJSON sections and envelopes, Markdown doc and section nodes, config nodes.
+OWN_TEXT_SOURCES = frozenset({"json_doc_scanner", "doc_scanner", "config_scanner"})
+
+
+def own_text_of(node: object) -> str | None:
+    """Return the text a doc-like node is scored on, or ``None`` for a code node.
+
+    A node whose scanner is in :data:`OWN_TEXT_SOURCES` is not a slice of
+    its file, so it is scored on its own indexed text: ``level_1`` and
+    ``level_2`` joined by a newline.  Works on a scanned node and on a stored
+    row alike.  A DocJSON envelope's ``level_2`` is the first 4000 characters
+    of its file, so its text stays bounded.
+
+    Args:
+        node: An ``AxiomNode`` (scanned or read back from the index).
+
+    Returns:
+        The node's own text, or ``None`` when its body comes from the file.
+    """
+    if getattr(node, "source", None) not in OWN_TEXT_SOURCES:
+        return None
+    return f"{getattr(node, 'level_1', None) or ''}\n{getattr(node, 'level_2', None) or ''}"
+
 
 # ---------------------------------------------------------------------------
 # Value objects passed across the seam
@@ -42,7 +88,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class LostNode:
-    """A code node present in the DB but missing from the current scan."""
+    """A node present in the DB but missing from the current scan."""
 
     node_id: str
     code_hash: str
@@ -50,16 +96,20 @@ class LostNode:
     start_line: int | None
     end_line: int | None
     git_sha: str | None  # most-recent node_history git_sha (per-node baseline)
+    # The node's own last-indexed text, for a node that is not a slice of its
+    # file (a doc section or envelope, a Markdown node, a config node): scored
+    # on this, never on a git blob.  ``None`` for code nodes.
+    own_text: str | None = None
 
 
 @dataclass
 class FoundNode:
-    """A code node discovered in the current scan (a rename-target candidate)."""
+    """A node discovered in the current scan (a rename-target candidate)."""
 
     node_id: str
     code_hash: str
     location: str  # repo-relative path where the node now lives
-    body: str  # current body text read from disk
+    body: str  # current body: its file slice, whole file (module) or own text (doc-like)
     is_new: bool  # True iff this node had no prior baseline (appeared this build)
 
 
@@ -93,7 +143,7 @@ class ScoringSkipped:
     """
 
     node_id: str
-    reason: str  # "pool_cap" | "no_git"
+    reason: str  # "pool_cap" | "no_git" | "body_cap"
     candidates: int
 
 
@@ -185,7 +235,9 @@ def run_matcher(adapter: RenameAdapter, *, pool_cap: int) -> MatchResult:
       tie-break.  Pairs at/above ``adapter.threshold`` are applied; lost
       nodes left unmatched stayed lost (genuine deletion, no marker).  A lost
       node whose prior body is unreachable falls to per-node exact-hash with
-      reason ``no_git``.
+      reason ``no_git``.  A pair with a body over :data:`BODY_CAP_CHARS` is
+      not scored; an unmatched lost node that lost a candidate that way is
+      recorded skipped with reason ``body_cap``.
 
     Args:
         adapter: A :class:`RenameAdapter` implementation.
@@ -263,9 +315,17 @@ def _similarity_scope(
     found_new: list[FoundNode],
     result: MatchResult,
 ) -> None:
-    """Similarity-score a healthy scope and greedily assign best matches."""
+    """Similarity-score a healthy scope and greedily assign best matches.
+
+    A pair whose bodies differ in length too much to reach the threshold is
+    dropped unscored (``2 * min / (len_a + len_b)`` bounds the ratio).  A pair
+    with either body over :data:`BODY_CAP_CHARS` is never scored; a lost node
+    left unmatched after losing such a candidate gets a ``body_cap``
+    :class:`ScoringSkipped` record, and the scope counts as degraded once.
+    """
     scored: list[tuple[float, str, str, LostNode, FoundNode]] = []
     unscorable: list[LostNode] = []
+    capped: set[str] = set()
 
     for lost in sorted(lost_nodes, key=lambda n: n.node_id):
         ob = adapter.old_body(lost)
@@ -275,6 +335,15 @@ def _similarity_scope(
             unscorable.append(lost)
             continue
         for f in found_new:
+            if lost.code_hash and lost.code_hash == f.code_hash:
+                scored.append((1.0, lost.node_id, f.node_id, lost, f))
+                continue
+            shorter, longer = sorted((len(ob), len(f.body)))
+            if longer and 2 * shorter / (shorter + longer) < adapter.threshold:
+                continue  # cannot reach the threshold whatever the text
+            if longer > BODY_CAP_CHARS:
+                capped.add(lost.node_id)
+                continue
             ratio = body_ratio(ob, f.body, lost.code_hash, f.code_hash)
             scored.append((ratio, lost.node_id, f.node_id, lost, f))
 
@@ -292,13 +361,21 @@ def _similarity_scope(
             used_lost.add(lid)
             used_found.add(fid)
 
+    any_capped = False
     for lost in lost_nodes:
         if lost in unscorable:
             continue
         if lost.node_id not in used_lost:
-            # Scored but below threshold for every candidate -> genuine
+            if lost.node_id in capped:
+                # A candidate went unscored over the body cap: the
+                # NOT_FOUND may be an undetected rename (suspect signal).
+                result.skipped.append(ScoringSkipped(lost.node_id, "body_cap", len(found_new)))
+                any_capped = True
+            # Otherwise scored below threshold for every candidate -> genuine
             # deletion.  No suspect marker (it *was* scored).
             result.not_found.append(lost.node_id)
+    if any_capped:
+        result.degraded_scopes["body_cap"] = result.degraded_scopes.get("body_cap", 0) + 1
 
     if unscorable:
         _exact_fallback(adapter, unscorable, found_new, "no_git", result)
@@ -369,6 +446,9 @@ class CodeRenameAdapter:
         self._since_sha = since_sha
         self._no_git = no_git
         self._found_loc = {f.node_id: f.location for f in found}
+        # ``git show`` blobs read this run, keyed ``(sha, path)``: N lost
+        # functions in one file at one SHA read the blob once.
+        self._blob_cache: dict[tuple[str, str], str | None] = {}
         #: New IDs that received a migrated history/edges (RENAMED) this run.
         self.applied_new_ids: list[str] = []
         #: ``(old_id, new_id, unreadable, not_patched)`` per applied rename
@@ -431,8 +511,24 @@ class CodeRenameAdapter:
         return scopes
 
     def old_body(self, lost: LostNode) -> str | None:
+        """Return *lost*'s prior body: its own text, or its slice of the git blob.
+
+        A doc-like node (``own_text`` set) is scored on its stored text and
+        never reads git.  A code node reads ``git show <sha>:<path>`` through
+        the per-run blob cache, sliced to its lines (a module takes the whole
+        file).
+
+        Args:
+            lost: The lost node.
+
+        Returns:
+            The body text, or ``None`` when it is unreachable (no git, no
+            baseline SHA, or the blob is gone).
+        """
         from axiom_graph.index.git_utils import get_old_body  # noqa: PLC0415
 
+        if lost.own_text is not None:
+            return lost.own_text
         if self._no_git or not lost.git_sha:
             return None
         return get_old_body(
@@ -441,6 +537,7 @@ class CodeRenameAdapter:
             lost.location,
             lost.start_line,
             lost.end_line,
+            blob_cache=self._blob_cache,
         )
 
     def apply(self, old_id: str, new_id: str) -> None:

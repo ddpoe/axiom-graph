@@ -10,6 +10,7 @@ from pathlib import Path
 from axiom_annotations import workflow
 from mcp.types import TextContent
 
+from axiom_graph import __version__
 from axiom_graph.index import builder
 from axiom_graph.mcp.server import mcp
 
@@ -18,7 +19,7 @@ SECOND_LINE = "Row | with a pipe."
 
 
 def _call(name: str, arguments: dict) -> list:
-    return list(asyncio.run(mcp.call_tool(name, arguments)))
+    return asyncio.run(mcp.call_tool(name, arguments)).content
 
 
 def _project_with_quoted_doc(root: Path) -> Path:
@@ -37,6 +38,11 @@ def _project_with_quoted_doc(root: Path) -> Path:
     )
     builder.build(root, project_id="proj", discovery_only=False)
     return doc
+
+
+@workflow(purpose="The server reports axiom-graph's own version, not the mcp library's, in its initialize reply")
+def test_server_reports_axiom_graph_version():
+    assert mcp.version == __version__
 
 
 @workflow(purpose="No registered MCP tool declares an output schema, so no result is duplicated as structuredContent")

@@ -445,6 +445,7 @@ def _move_section_identities(conn: sqlite3.Connection, moves: dict[str, str], fi
             ledger.
     """
     now = db._now_utc()
+    fts_rows: list[db.FtsRow] = []
     for old_id, new_id in moves.items():
         row = conn.execute("SELECT * FROM nodes WHERE id = ?", (old_id,)).fetchone()
         if row is None:
@@ -458,11 +459,13 @@ def _move_section_identities(conn: sqlite3.Connection, moves: dict[str, str], fi
         conn.execute(
             "INSERT OR IGNORE INTO tags (node_id, tag) SELECT ?, tag FROM tags WHERE node_id = ?", (new_id, old_id)
         )
-        conn.execute("DELETE FROM node_fts WHERE id = ?", (new_id,))
-        conn.execute(
-            "INSERT INTO node_fts (id, level_1, level_2) SELECT ?, level_1, level_2 FROM node_fts WHERE id = ?",
-            (new_id, old_id),
-        )
+        # node_fts mirrors the nodes row's text: the moved row's FTS entry is
+        # read from the row just copied and written with the others in bulk
+        # (a per-id node_fts statement is a full scan of the FTS table).
+        fts_rows.append((new_id, row["level_1"], row["level_2"] or ""))
+    db.replace_fts_rows_conn(conn, fts_rows)
+    new_ids = set(moves.values())
+    db.delete_fts_rows_conn(conn, [old_id for old_id in moves if old_id not in new_ids])
     for old_id, new_id in moves.items():
         conn.execute(
             "INSERT OR IGNORE INTO node_renames (old_id, new_id, renamed_at, file_path) VALUES (?, ?, ?, ?)",
@@ -475,7 +478,6 @@ def _move_section_identities(conn: sqlite3.Connection, moves: dict[str, str], fi
         db.rekey_verification_targets_conn(conn, old_id, new_id)
     for old_id in moves:
         conn.execute("DELETE FROM tags WHERE node_id = ?", (old_id,))
-        conn.execute("DELETE FROM node_fts WHERE id = ?", (old_id,))
         conn.execute("DELETE FROM node_verification WHERE node_id = ?", (old_id,))
         conn.execute("DELETE FROM nodes WHERE id = ?", (old_id,))
 
@@ -498,7 +500,7 @@ def _retire_vanished_sections(conn: sqlite3.Connection, doc_node_id: str, vanish
     ph = ",".join("?" * len(ids))
     prefix = f"{doc_node_id}::"
     conn.execute(f"DELETE FROM tags WHERE node_id IN ({ph})", ids)
-    conn.execute(f"DELETE FROM node_fts WHERE id IN ({ph})", ids)
+    db.delete_fts_rows_conn(conn, ids)
     conn.execute(f"DELETE FROM node_verification WHERE node_id IN ({ph})", ids)
     conn.execute(f"DELETE FROM edges WHERE from_id IN ({ph})", ids)
     conn.execute(
@@ -799,8 +801,10 @@ def save_and_reindex(
         stored_text = doc_stamps.stored_section_texts(
             conn, [n.id for n in nodes if getattr(n, "subtype", None) == "docjson_section"]
         )
+        fts_rows: list = []
         for node in nodes:
-            db.upsert_node_conn(conn, node)
+            db.upsert_node_conn(conn, node, fts_rows=fts_rows)
+        db.replace_fts_rows_conn(conn, fts_rows)
         db.upsert_edges_conn(conn, edges)
         for rec in doc_recs:
             db.upsert_doc(conn, rec)

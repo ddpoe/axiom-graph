@@ -1,4 +1,4 @@
-<!-- generated from axiom_graph::docs/consumer/get-started/connect-your-agent @ 82124bbef4fd; do not edit -->
+<!-- generated from axiom_graph::docs/consumer/get-started/connect-your-agent @ 5661a4139987; do not edit -->
 
 # Connect Your Agent
 
@@ -201,6 +201,8 @@ The server logs to stderr, because stdout carries the protocol. At the default l
   "AXIOM_GRAPH_LOG_FILE": "/tmp/axiom-graph-mcp.log"
 }
 ```
+
+Every log line carries the server's process id. A build logs each phase as `build: <phase> start` and `build: <phase> done (N.NNNs)`, so a slow build shows which phase it is in. A tool call that runs longer than 60 seconds logs a warning naming the tool and its thread, followed by a stack dump of every thread. The dump goes to `AXIOM_GRAPH_LOG_FILE` when that is set and to stderr otherwise. Set `AXIOM_GRAPH_TOOL_WATCHDOG_SECONDS` to change the threshold, or to `0` to turn the watchdog off.
 
 `DEBUG` adds each SQL statement. `AXIOM_GRAPH_LOG_FILE` copies the log to that file, rotated at 5 MB with two backups, so you can `tail -f` it while the agent works. [Configuration](configuration.md) lists both variables.
 

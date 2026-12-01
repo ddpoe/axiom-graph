@@ -8,6 +8,28 @@ All notable changes to axiom-graph are recorded here. Format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-01
+
+### Upgrading from 3.1
+
+1. **If you pinned `mcp<2`** (the 2.4.0 notes suggested it), remove that pin first; axiom-graph now needs mcp 2.3 or later.
+2. **Upgrade the package:** `pip install -U axiom-graph` (or your tool's equivalent), in the environment the MCP server runs from.
+3. **Restart the MCP server** (`/mcp` in Claude Code).
+
+### Added
+
+- The MCP server log shows each build phase with its duration (`build: <phase> start` and `build: <phase> done (N.NNNs)`), the start of the staleness refresh, and the server's pid on every line, on stderr as well as in the log file; `AXIOM_GRAPH_LOG_LEVEL` now sets the server's level. `axiom-graph build` in a terminal shows the phase lines only when `AXIOM_GRAPH_LOG_LEVEL=DEBUG`. A tool call running past 60 s logs a warning naming its thread and a stack dump of every thread, to the `AXIOM_GRAPH_LOG_FILE` log file when it is set and to stderr otherwise. Set `AXIOM_GRAPH_TOOL_WATCHDOG_SECONDS` to change the threshold (`0` turns it off).
+
+### Changed
+
+- **axiom-graph now runs on mcp 2.x: the `mcp` dependency moves from `>=1.0,<2` to `>=2.3.0,<3`.** The server is built on the SDK's `MCPServer` (the 2.x name for `FastMCP`). Tools, their arguments and their plain-text results are unchanged. An environment that pins `mcp<2` itself, as the 2.4.0 notes suggested, must drop that pin before upgrading, or the install won't resolve.
+
+### Fixed
+
+- The MCP server's `initialize` reply now reports axiom-graph's version as `serverInfo.version`. It used to report the mcp library's version, so a client couldn't tell which axiom-graph answered.
+- `build` no longer stalls for minutes to hours after sections are added or removed in a large DocJSON file. Rename detection now compares doc sections by their own text instead of the whole file, so it also stops welding unrelated sections onto each other. Very large code bodies are no longer similarity-scored; they are reported with a `RENAME_SCORING_SKIPPED` (`body_cap`) event.
+- Builds, purges and doc renames that touch many nodes no longer run one full-text-index scan per node. Full-text updates are batched, which removes most of the time spent writing nodes on large indexes. The doc stamp check also reads each linked source file once per build.
+
 ## [3.1.0] - 2026-10-30
 
 ### Upgrading from 3.0

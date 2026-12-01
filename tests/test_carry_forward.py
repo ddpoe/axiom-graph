@@ -683,7 +683,7 @@ def test_mcp_tool_carries_through_its_registered_function(project: Path, tmp_pat
     _merge(branch, project)
 
     def _call(**args) -> str:
-        blocks = list(asyncio.run(mcp.call_tool("axiom_graph_carry_forward", {"project_root": str(project), **args})))
+        blocks = asyncio.run(mcp.call_tool("axiom_graph_carry_forward", {"project_root": str(project), **args})).content
         return blocks[0].text
 
     dry = _call(worktree_path=str(branch), dry_run=True)
@@ -694,22 +694,18 @@ def test_mcp_tool_carries_through_its_registered_function(project: Path, tmp_pat
     assert "Stale only through their children or linked sections (3):" in dry_listed
     assert f"- {MODULE}" in dry_listed.splitlines()
 
-    blocks = list(
-        asyncio.run(
-            mcp.call_tool("axiom_graph_carry_forward", {"project_root": str(project), "worktree_path": str(branch)})
-        )
-    )
+    blocks = asyncio.run(
+        mcp.call_tool("axiom_graph_carry_forward", {"project_root": str(project), "worktree_path": str(branch)})
+    ).content
     text = blocks[0].text
 
     assert text.startswith("Carried 3 verification(s) from ")
     assert "Stale here: " in text and "-> 0 after." in text
     assert set(_statuses(project, FOO, TEST, SECTION).values()) == {("VERIFIED", "VERIFIED")}
 
-    refused = list(
-        asyncio.run(
-            mcp.call_tool("axiom_graph_carry_forward", {"project_root": str(project), "worktree_path": str(project)})
-        )
-    )
+    refused = asyncio.run(
+        mcp.call_tool("axiom_graph_carry_forward", {"project_root": str(project), "worktree_path": str(project)})
+    ).content
     assert refused[0].text.startswith("ERROR: carry-forward refused:")
 
 

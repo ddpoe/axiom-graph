@@ -580,7 +580,7 @@ def test_mcp_read_doc_passes_fields_and_where(project: Path) -> None:
 
     args = {"project_root": str(project), "doc_id": doc_id, "outline": True}
     args |= {"fields": ["Owner"], "where": {"State": ["blocked"]}}
-    text = list(asyncio.run(mcp.call_tool("axiom_graph_read_doc", args)))[0].text
+    text = asyncio.run(mcp.call_tool("axiom_graph_read_doc", args)).content[0].text
 
     lines = _outline_lines(text)
     assert list(lines) == [f"{doc_id}::row-d"]

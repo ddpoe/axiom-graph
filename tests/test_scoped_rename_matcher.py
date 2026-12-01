@@ -5,7 +5,8 @@ manual apply/revert escape hatch.
 
 Tier 1 — plain pytest:
     Pure matcher internals (ratio scoring, guard predicate, greedy pairing,
-    threshold boundary, pool-cap fallback) exercised through a fake adapter.
+    threshold boundary, pool-cap fallback) exercised through a fake adapter;
+    the adapter's own-text old body and per-run git blob cache.
 
 Tier 2 — @workflow(purpose=...):
     Subsystem scenarios: newly-appeared guard, greedy multi-candidate,
@@ -19,13 +20,17 @@ Tier 3 — @workflow(purpose=...) + Step():
 
 from __future__ import annotations
 
+import difflib
+import json
 import subprocess
 from pathlib import Path
 
 from axiom_annotations import Step, workflow
 
-from axiom_graph.index import db
+from axiom_graph.index import db, git_utils
 from axiom_graph.index.rename_matcher import (
+    BODY_CAP_CHARS,
+    CodeRenameAdapter,
     FoundNode,
     LostNode,
     ScopePool,
@@ -91,6 +96,61 @@ def _lost(node_id, code_hash="h", location="mod.py"):
 
 def _found(node_id, body, code_hash="h", location="mod.py", is_new=True):
     return FoundNode(node_id=node_id, code_hash=code_hash, location=location, body=body, is_new=is_new)
+
+
+def _spy_sequence_matcher(monkeypatch, cap: int | None = None) -> list[tuple[int, int]]:
+    """Record the input lengths of every SequenceMatcher built from now on.
+
+    With *cap* set, an input over it raises at once, so a regression fails
+    fast instead of spending minutes on one whole-file ratio.
+    """
+    seen: list[tuple[int, int]] = []
+    real = difflib.SequenceMatcher
+
+    class _Spy(real):
+        def __init__(self, isjunk=None, a="", b="", autojunk=True):
+            seen.append((len(a), len(b)))
+            if cap is not None and max(len(a), len(b)) > cap:
+                raise RuntimeError(f"similarity input over the cap: {len(a)} x {len(b)}")
+            super().__init__(isjunk, a, b, autojunk)
+
+    monkeypatch.setattr(difflib, "SequenceMatcher", _Spy)
+    return seen
+
+
+def _write_doc(root: Path, sections: list[tuple[str, str, str]], name: str = "guide") -> None:
+    """Write ``docs/<name>.docjson`` by hand from ``(id, heading, content)`` triples."""
+    docs = root / "docs"
+    docs.mkdir(exist_ok=True)
+    doc = {
+        "title": "Guide",
+        "tags": [],
+        "sections": [{"id": sid, "heading": heading, "content": content} for sid, heading, content in sections],
+    }
+    (docs / f"{name}.docjson").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+_TOPIC_X = (
+    "The indexer walks every configured source root, parses each changed file, "
+    "and records one node per function, class and module it finds. Unchanged "
+    "files are skipped by comparing their modification time with the stored one."
+)
+_TOPIC_Y = (
+    "Release notes go under the Unreleased heading of the changelog. A version "
+    "number moves only at a release the maintainer asks for, and the public "
+    "mirror is synced from the tagged commit afterwards."
+)
+_TOPIC_W = (
+    "Colour palettes for the graph viewer: amber marks a stale node, teal a "
+    "verified one, and grey an archived document."
+)
+# A long unchanged section: the file stays mostly the same across the edit,
+# so a whole-file comparison would score every section pair alike.
+_OVERVIEW = " ".join(f"This guide covers part {i} of indexing and releases." for i in range(40))
+_TOPIC_UNRELATED = (
+    "Quarterly budgeting spreadsheet owners: finance keeps the ledger; procurement "
+    "keeps vendor quotes; facilities keeps building keys."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -174,9 +234,83 @@ def test_run_matcher_pool_cap_routes_to_exact_fallback():
     assert result.degraded_scopes.get("pool_cap") == 1
 
 
+def test_old_body_returns_own_text_without_git(tmp_path, monkeypatch):
+    """A lost node carrying its own indexed text is scored on it; git is never asked."""
+    calls: list[list[str]] = []
+    monkeypatch.setattr(git_utils, "_run_git", lambda args, root: calls.append(args) or "whole file")
+    lost = LostNode(
+        node_id="p::docs/g::a",
+        code_hash="h",
+        location="docs/g.docjson",
+        start_line=None,
+        end_line=None,
+        git_sha=None,
+        own_text="Heading\nsection text",
+    )
+    adapter = CodeRenameAdapter(tmp_path / "graph.db", tmp_path, [lost], [], None, 0.6)
+    assert adapter.old_body(lost) == "Heading\nsection text"
+    assert calls == []
+
+
+def test_old_body_reads_each_git_blob_once_per_run(tmp_path, monkeypatch):
+    """N lost functions in one file at one SHA read the blob once, each sliced to its own lines."""
+    calls: list[list[str]] = []
+
+    def _fake_git(args, root):
+        calls.append(args)
+        return "line1\nline2\nline3\nline4\n"
+
+    monkeypatch.setattr(git_utils, "_run_git", _fake_git)
+    first = LostNode("p::m::f", "h1", "m.py", 1, 2, "sha1")
+    second = LostNode("p::m::g", "h2", "m.py", 3, 4, "sha1")
+    adapter = CodeRenameAdapter(tmp_path / "graph.db", tmp_path, [first, second], [], None, 0.6)
+    assert adapter.old_body(first) == "line1\nline2\n"
+    assert adapter.old_body(second) == "line3\nline4\n"
+    assert len(calls) == 1
+
+
 # ---------------------------------------------------------------------------
 # Tier 2 — subsystem scenarios
 # ---------------------------------------------------------------------------
+
+
+@workflow(
+    purpose="A pair whose old or new body is over the body cap is never similarity-scored: "
+    "the unmatched lost node gets a ScoringSkipped record with reason body_cap and its "
+    "scope counts as degraded, while a healthy scope beside it still scores and welds"
+)
+def test_body_cap_skips_scoring_and_records_suspect(monkeypatch):
+    seen = _spy_sequence_matcher(monkeypatch)
+    big = "x = 1\n" * (BODY_CAP_CHARS // 6 + 10)
+    under = "x = 1\n" * (BODY_CAP_CHARS // 6 - 10)
+    # Old body over the cap; then only the new body over it.
+    capped_old = ScopePool(
+        lost=[_lost("p::big::old", code_hash="h1", location="big.py")],
+        found=[_found("p::big::new", under, code_hash="h2", location="big.py")],
+    )
+    capped_new = ScopePool(
+        lost=[_lost("p::huge::old", code_hash="h3", location="huge.py")],
+        found=[_found("p::huge::new", big, code_hash="h4", location="huge.py")],
+    )
+    healthy = ScopePool(
+        lost=[_lost("p::m::a", code_hash="ha")],
+        found=[_found("p::m::a2", "alpha beta", code_hash="fa")],
+    )
+    adapter = _FakeAdapter(
+        [capped_old, capped_new, healthy],
+        {"p::big::old": big, "p::huge::old": under, "p::m::a": "alpha betb"},
+        threshold=0.6,
+    )
+    result = run_matcher(adapter, pool_cap=50)
+
+    assert adapter.applied == [("p::m::a", "p::m::a2")]
+    assert {(s.node_id, s.reason, s.candidates) for s in result.skipped} == {
+        ("p::big::old", "body_cap", 1),
+        ("p::huge::old", "body_cap", 1),
+    }
+    assert {"p::big::old", "p::huge::old"} <= set(result.not_found)
+    assert result.degraded_scopes == {"body_cap": 2}
+    assert seen and all(max(a, b) <= BODY_CAP_CHARS for a, b in seen)
 
 
 @workflow(
@@ -514,3 +648,99 @@ def test_us4_mark_clean_clears_renamed(git_project, git_db_path):
     )
     build_index(git_db_path, git_project, project_id="u4mc", discovery_only=True)
     assert _own_status(git_db_path, new_id) == "VERIFIED"
+
+
+@workflow(
+    purpose="A build after sections are removed from and added to a DocJSON file of several "
+    "hundred KB scores each section on its own text: no similarity comparison receives a "
+    "whole-file body or any input over the body cap, the renamed sections weld to their "
+    "predecessors, and a removed section with no successor is pruned with a tombstone"
+)
+def test_large_docjson_edit_never_scores_whole_file(git_project, git_db_path, monkeypatch):
+    def _text(i: int) -> str:
+        return " ".join(f"term{i}x{j}" for j in range(110))
+
+    sections = [(f"s{i:03d}", f"Section {i}", _text(i)) for i in range(250)]
+    _write_doc(git_project, sections)
+    assert (git_project / "docs" / "guide.docjson").stat().st_size > 5 * BODY_CAP_CHARS
+    _commit(git_project, "c1")
+    build_index(git_db_path, git_project, project_id="lg", discovery_only=False)
+
+    # Rename and lightly edit s010 and s200; drop s100 with no successor.
+    edited = [s for s in sections if s[0] not in {"s010", "s100", "s200"}]
+    edited.append(("renamed-a", "Section 10", _text(10) + " edited"))
+    edited.append(("renamed-b", "Section 200", _text(200) + " edited"))
+    _write_doc(git_project, edited)
+    _commit(git_project, "c2")
+    seen = _spy_sequence_matcher(monkeypatch, cap=BODY_CAP_CHARS)
+    summary = build_index(git_db_path, git_project, project_id="lg", discovery_only=True)
+
+    assert not [w for w in summary.warnings if "rename detection failed" in w]
+    assert seen, "the renamed sections were similarity-scored"
+    assert max(max(a, b) for a, b in seen) <= BODY_CAP_CHARS
+    renames = _rename_map(git_db_path)
+    assert renames.get("lg::docs/guide::s010") == "lg::docs/guide::renamed-a"
+    assert renames.get("lg::docs/guide::s200") == "lg::docs/guide::renamed-b"
+    # A section removed from a file the build parsed is pruned with a tombstone.
+    assert _own_status(git_db_path, "lg::docs/guide::s100") is None
+    assert "DELETED" in [e["change_type"] for e in _history_change_types(git_db_path, "lg::docs/guide::s100")]
+
+
+@workflow(
+    purpose="US-2 crossing-order section renames: two hand-renamed and lightly edited DocJSON "
+    "sections whose new ids sort in the crossing order each weld to the section their text "
+    "came from, and an unrelated new section stays fresh while the removed section it "
+    "replaced is pruned with a DELETED tombstone"
+)
+def test_us2_crossing_order_section_renames_weld_by_content(git_project, git_db_path):
+    口 = Step(
+        step_num=1,
+        name="Baseline",
+        purpose="Index a DocJSON doc with sections a (topic X), c (topic W) and z (topic Y), and commit",
+    )
+    _write_doc(
+        git_project,
+        [
+            ("a", "Indexing", _TOPIC_X),
+            ("c", "Viewer colours", _TOPIC_W),
+            ("keep", "Overview", _OVERVIEW),
+            ("z", "Releases", _TOPIC_Y),
+        ],
+    )
+    _commit(git_project, "c1")
+    build_index(git_db_path, git_project, project_id="xo", discovery_only=False)
+
+    口 = Step(
+        step_num=2,
+        name="Hand-rename and edit",
+        purpose="Remove a, c and z; add y (a's text, lightly edited), b (z's text, lightly edited) "
+        "and m (unrelated text), then build",
+    )
+    _write_doc(
+        git_project,
+        [
+            ("b", "Releases", _TOPIC_Y + " Tags are signed."),
+            ("keep", "Overview", _OVERVIEW),
+            ("m", "Budget owners", _TOPIC_UNRELATED),
+            ("y", "Indexing", _TOPIC_X.replace("every configured", "each configured")),
+        ],
+    )
+    _commit(git_project, "c2")
+    build_index(git_db_path, git_project, project_id="xo", discovery_only=True)
+
+    口 = Step(
+        step_num=3,
+        name="Assert content-true welds",
+        purpose="a welds to y and z to b; m is fresh and c is gone with a DELETED tombstone",
+    )
+    renames = _rename_map(git_db_path)
+    assert renames.get("xo::docs/guide::a") == "xo::docs/guide::y"
+    assert renames.get("xo::docs/guide::z") == "xo::docs/guide::b"
+    assert "xo::docs/guide::c" not in renames
+    assert "xo::docs/guide::m" not in renames.values()
+    # A section removed from a file the build parsed, with no successor, is
+    # pruned with a DELETED tombstone (the doc form of NOT_FOUND).
+    assert _own_status(git_db_path, "xo::docs/guide::c") is None
+    assert "DELETED" in [e["change_type"] for e in _history_change_types(git_db_path, "xo::docs/guide::c")]
+    assert _own_status(git_db_path, "xo::docs/guide::y") == "RENAMED"
+    assert db.get_history(git_db_path, "xo::docs/guide::y"), "y inherited a's history"

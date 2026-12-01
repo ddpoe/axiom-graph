@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 from axiom_annotations import workflow, task, Step, AutoStep
 
 from axiom_graph.config import AxiomGraphConfig, ProjectIdMismatchError, db_path_for
-from axiom_graph.index import annotation_findings, db, doc_ids, doc_stamps
+from axiom_graph.index import annotation_findings, db, doc_ids, doc_stamps, phase_log
 from axiom_graph.index.file_state import BuildDiscovery, file_unchanged_since
 from axiom_graph.index.link_maintenance import link_rewrite_warnings
 from axiom_graph.index.walk import TreeListing, suffix_matcher
@@ -236,6 +236,7 @@ def _resolve_project_id(db_path: Path, project_root: Path, explicit_id: str | No
     inputs="project_root path, optional project_id, discovery_only flag",
     outputs="Summary dict {nodes_written, nodes_skipped, edges_written, edges_skipped, nodes_renamed, nodes_purged, warnings, annotation_findings, annotation_findings_new, annotation_findings_resolved}",
 )
+@phase_log.timed_phases("build", phase_log.phase_logger("build"))
 def build(
     project_root: Path,
     project_id: str | None = None,
@@ -274,9 +275,15 @@ def build(
         ``orphaned_step_rows`` (step rows still parentless anywhere in the
         index) and ``surplus_delegate_edges`` (delegate links still held by
         AutoSteps that hold more than one).
+
+    Every phase logs ``build: <phase> start`` and ``build: <phase> done
+    (N.NNNs)`` at INFO, named as its Step / AutoStep marker names it (see
+    :mod:`axiom_graph.index.phase_log`); a phase the build leaves by raising
+    logs ``build: <phase> failed (N.NNNs): <error>`` at WARNING.
     """
     t0 = time.monotonic()
     logger.info("build: start (project_root=%s, discovery_only=%s)", project_root, discovery_only)
+    phases = phase_log.current_phases()
 
     口 = Step(
         step_num=1,
@@ -285,6 +292,7 @@ def build(
         "once for the whole build",
         outputs="config, skip_dirs, source_roots and their fingerprint",
     )
+    phases.begin("Resolve project root and config")
     project_root = Path(project_root).resolve()
 
     logger.debug("build: resolving config from %s", project_root)
@@ -310,6 +318,7 @@ def build(
         outputs="db_path, project_id",
         critical="The project id resolves --id, then axiom-graph.toml, then the index's id (stored, or for an index that predates stored ids the one prefix its nodes share), then the directory name.  A resolved id that differs from the index's id raises ProjectIdMismatchError before any scanning, so a build never indexes the project a second time under another id; an index with no id of its own records the resolved one",
     )
+    phases.begin("Init DB, run migrations, and resolve the project id")
     # Resolve configured DB path (defaults to .axiom_graph/graph.db).
     # Ensure the parent directory exists before init.
     db_path = db_path_for(project_root)
@@ -373,6 +382,7 @@ def build(
             "walked_code_files"
         ),
     )
+    phases.begin("Scan Python files")
     # ------------------------------------------------------------------
     # Module scanner — every .py file under project_root
     # ------------------------------------------------------------------
@@ -459,6 +469,8 @@ def build(
     # annotation rows are kept (not current, not gone) for when it returns.
     js_scanning_unavailable = False
     if config.scan.js_paths:
+        # Part of step 3 in the workflow view; a phase of its own in the log.
+        phases.begin("Scan JS/TS files")
         from axiom_graph.scanners.js_scanner import HAS_TREE_SITTER as _js_available
 
         if _js_available:
@@ -535,6 +547,7 @@ def build(
         outputs="warnings for structurally malformed stored ids; DocIdNamespaceError when the index is un-migrated",
         critical="This phase must run BEFORE step 5's scanning loop — that loop upserts doc rows as it goes, so a gate placed after it has already changed the index and 'nothing was written' stops being true.  The malformed-id advisory never blocks: it warns and excludes the offending row, so one corrupt id cannot decide the verdict for a whole tree",
     )
+    phases.begin("Reconcile the doc-id namespace")
     # ------------------------------------------------------------------
     # Doc-namespace reconciliation gate.
     #
@@ -595,6 +608,7 @@ def build(
         outputs="all_nodes/all_edges extended with doc and section nodes; doc/section records upserted; warnings for missing roots and for dotted DocJSON filenames the store has not seen before; the current dotted set for Step 15",
         critical="The advisories enumerate every DocJSON on disk, not the files walked this build, so an incremental build sees the same set as a full one and ordinary JSON beside the docs never produces one.  A dotted filename is advised once, by the build that first sees it, and not again while it stays.  A doc id is now the configured root plus the file's path within it, so two in-project documents can no longer converge on one identity — the dotted-filename advisory is about a path that misreads, not about a collision",
     )
+    phases.begin("Scan doc files")
     # ------------------------------------------------------------------
     # Doc + JSON doc scanners — loop over configured docs_dirs
     # ------------------------------------------------------------------
@@ -703,6 +717,8 @@ def build(
     # again while it stays on disk.  The store is read here, after the
     # doc-id namespace gate; this build writes it only at its last step.
     # ------------------------------------------------------------------
+    # Part of step 5 in the workflow view; a phase of its own in the log.
+    phases.begin("Report doc-id advisories")
     stored_annotations = db.read_annotation_store(db_path)
     current_dotted: list[str] | None = None
     try:
@@ -760,6 +776,7 @@ def build(
         inputs="project_root, stored_mtimes",
         outputs="all_nodes extended with config nodes",
     )
+    phases.begin("Scan config directories")
     # ------------------------------------------------------------------
     # Config scanner — .claude/ directory (if present)
     # ------------------------------------------------------------------
@@ -807,9 +824,9 @@ def build(
         step_num=7,
         name="Batch upsert nodes and edges",
         purpose=(
-            "Validate ontology constraints and upsert all discovered nodes (single transaction) then "
-            "edges (single transaction), then resolve delegate and validates links whose target is no "
-            "live node by following the re-export relation"
+            "Validate ontology constraints and upsert all discovered nodes (single transaction, their full-text "
+            "rows collected and written in one bulk replace) then edges (single transaction), then resolve "
+            "delegate and validates links whose target is no live node by following the re-export relation"
         ),
         inputs=(
             "all_nodes, all_edges; a pre-upsert snapshot of the index rows this build's nodes and edges name and of "
@@ -828,6 +845,7 @@ def build(
             "its target is live or resolves; a delegate link is always written"
         ),
     )
+    phases.begin("Batch upsert nodes and edges")
     # ------------------------------------------------------------------
     # Validate ontology and upsert nodes (single transaction)
     # ------------------------------------------------------------------
@@ -880,13 +898,20 @@ def build(
         stored_section_text = doc_stamps.stored_section_texts(
             conn, [n.id for n in all_nodes if getattr(n, "subtype", None) == "docjson_section"]
         )
+        # The upserts hand their full-text rows here, written in one bulk
+        # replace after the loop: a per-node FTS delete is a full scan of the
+        # FTS table, so a loop of them grows with the rows rewritten times the
+        # table size.  The write lands before anything reads node_fts and
+        # before the section re-sync and optimize steps below.
+        fts_rows: list = []
         for node in all_nodes:
             口 = AutoStep(step_num=7.1, name="Upsert node")
-            written = db.upsert_node_conn(conn, node, discovery_only=discovery_only, git_sha=git_sha)
+            written = db.upsert_node_conn(conn, node, discovery_only=discovery_only, git_sha=git_sha, fts_rows=fts_rows)
             if written:
                 nodes_written += 1
             else:
                 nodes_skipped += 1
+        db.replace_fts_rows_conn(conn, fts_rows)
     live_types = LiveNodeLookup(
         db_path,
         project_root,
@@ -908,6 +933,8 @@ def build(
     # ------------------------------------------------------------------
     # Validate ontology and upsert edges (single transaction)
     # ------------------------------------------------------------------
+    # Part of step 7 in the workflow view; a phase of its own in the log.
+    phases.begin("Upsert edges")
     with db._connect(db_path) as conn:
         kept_edges: list = []
         for edge in all_edges:
@@ -954,8 +981,10 @@ def build(
     # above, the index holds every node and every re-export marker, and the
     # closure can be walked.  Deliberately not a phase of its own:
     # renumbering the steps below it would strand the existing step nodes,
-    # which is the very surface this pass exists to repair.
+    # which is the very surface this pass exists to repair.  Its log lines
+    # name a phase of its own all the same.
     # ------------------------------------------------------------------
+    phases.begin("Resolve link targets")
     targets_resolved = _resolve_delegate_targets(
         db_path,
         all_edges,
@@ -980,10 +1009,12 @@ def build(
         step_num=8,
         name="Rename detection",
         purpose="Detect renames by scoped similarity: the nodes lost from the files this build parsed or found gone, "
-        "matched against the nodes those files gained, with git SHAs read in one batch",
+        "matched against the nodes those files gained, with git SHAs read in one batch; a doc-like node (DocJSON, "
+        "Markdown, config) is scored on its own indexed text, a code node on its file slice (a module on its file)",
         critical="The pools come only from parsed or vanished files, the pools a full build forms for them; a file "
         "left unparsed keeps every node it holds, so it never feeds a false rename",
     )
+    phases.begin("Rename detection")
     # ------------------------------------------------------------------
     # Scoped-similarity rename detection (replaces the exact-code_hash lookup)
     # ------------------------------------------------------------------
@@ -1016,6 +1047,7 @@ def build(
                     return s, e
                 return None, None
 
+            phases.begin("Build scope-reduced lost/found pools")
             口 = AutoStep(step_num=9, name="Build scope-reduced lost/found pools")
             # The lost pool: process nodes stored at a file this build parsed or
             # found gone that this scan did not produce -- the pool a full build
@@ -1032,6 +1064,8 @@ def build(
                 ]
                 lost_shas = db.latest_git_shas_conn(conn, [old.id for old in lost_rows], window=50)
 
+            # A doc-like node (DocJSON, Markdown, config) is scored on its own
+            # stored text; a code node on its file slice, read from git later.
             lost_nodes: list = []
             for old in lost_rows:
                 s, e = _line_range(old)
@@ -1044,6 +1078,7 @@ def build(
                         start_line=s,
                         end_line=e,
                         git_sha=sha,
+                        own_text=_rm.own_text_of(old),
                     )
                 )
 
@@ -1055,18 +1090,24 @@ def build(
                         continue
                     s, e = _line_range(node)
                     loc = (node.location or "").replace("\\", "/")
-                    body = ""
-                    try:
-                        if loc not in _file_cache:
-                            _file_cache[loc] = (
-                                (project_root / loc)
-                                .read_text(encoding="utf-8", errors="replace")
-                                .splitlines(keepends=True)
-                            )
-                        lines = _file_cache[loc]
-                        body = "".join(lines[(s - 1 if s else 0) : (e if e else len(lines))])
-                    except Exception:
-                        body = ""
+                    # A doc-like node is scored on its own text and never
+                    # reads its file; a code node takes its slice of the file,
+                    # and a module (no line range) the whole file.
+                    own_text = _rm.own_text_of(node)
+                    if own_text is not None:
+                        body = own_text
+                    else:
+                        try:
+                            if loc not in _file_cache:
+                                _file_cache[loc] = (
+                                    (project_root / loc)
+                                    .read_text(encoding="utf-8", errors="replace")
+                                    .splitlines(keepends=True)
+                                )
+                            lines = _file_cache[loc]
+                            body = "".join(lines[(s - 1 if s else 0) : (e if e else len(lines))])
+                        except Exception:
+                            body = ""
                     found_nodes.append(
                         _rm.FoundNode(
                             node_id=node.id,
@@ -1089,6 +1130,7 @@ def build(
                     cfg.rename.code_threshold,
                     no_git=no_git,
                 )
+                phases.begin("Run matcher + apply renames")
                 口 = AutoStep(step_num=10, name="Run matcher + apply renames")
                 match = _rm.run_matcher(adapter, pool_cap=cfg.rename.pool_cap)
                 nodes_renamed = len(match.applied)
@@ -1145,6 +1187,7 @@ def build(
     # An index that was empty before this build (init, first build) has no
     # change history, so nothing can be LINKED_STALE yet; baselining there
     # would only fill the agent-verified sign-off queue with every test.
+    phases.begin("Baseline new tests")
     scan_baselined_ids = (
         _baseline_new_tests(db_path, all_nodes, existing_ids_before | set(renamed_new_ids), git_sha, project_root)
         if index_had_nodes
@@ -1162,6 +1205,7 @@ def build(
     # reported, never verified.  An index that was empty before this build
     # (init, first build) has no legacy baseline to compare unstamped
     # sections against, so the unstamped-section gate is off for it.
+    phases.begin("Check doc stamps")
     stamp_verified_ids, stamp_text_verified_ids, raw_docjson_edit_ids = _reconcile_doc_stamps(
         db_path,
         project_root,
@@ -1181,6 +1225,7 @@ def build(
     # is verified now.  The files parsed above were judged by the scan.
     if index_had_nodes:
         try:
+            phases.begin("Adopt drifted doc stamps")
             口 = AutoStep(step_num=11, name="Adopt drifted doc stamps")
             adopted = doc_stamps.adopt_drifted_stamps(
                 db_path,
@@ -1194,6 +1239,7 @@ def build(
             stamp_verified_ids.extend(adopted.verified)
             stamp_text_verified_ids.extend(adopted.text_verified)
 
+    phases.begin("Purge stale entries and prune vanished doc sections")
     口 = AutoStep(step_num=12, name="Purge stale entries and prune vanished doc sections")
     # ------------------------------------------------------------------
     # Purge pass — remove DB rows for files that no longer exist on disk
@@ -1225,6 +1271,7 @@ def build(
     if scanned_doc_ids:
         try:
             with db._connect(db_path) as conn:
+                pruned_fts_ids: list[str] = []
                 for doc_id in scanned_doc_ids:
                     rows = conn.execute(
                         "SELECT id FROM nodes WHERE node_type = 'atomic_process' "
@@ -1235,9 +1282,15 @@ def build(
                     ).fetchall()
                     for r in rows:
                         if r["id"] not in scanned_section_ids:
-                            db.delete_node_by_id(conn, r["id"], reason_meta={"reason": "section removed from file"})
+                            db.delete_node_by_id(
+                                conn,
+                                r["id"],
+                                reason_meta={"reason": "section removed from file"},
+                                fts_ids=pruned_fts_ids,
+                            )
                             sections_pruned += 1
                             logger.info("build: pruned vanished doc section %s", r["id"])
+                db.delete_fts_rows_conn(conn, pruned_fts_ids)
         except Exception as exc:  # pragma: no cover
             per_file_pass_failed = True
             warnings.append(f"vanished-section pruning failed: {exc}")
@@ -1258,6 +1311,9 @@ def build(
     # validates, …) are out of scope and untouched by this primitive.
     # See pev-2026-05-15-reconcile-orphan-documents-edges for the full
     # invariant and rationale.
+    #
+    # Part of step 12 in the workflow view; a phase of its own in the log.
+    phases.begin("Reconcile documents edges")
     documents_edges_reconciled = 0
     # Both ends of every edge the reconcilers retire: the statuses those
     # links fed are recomputed by the staleness refresh.
@@ -1305,6 +1361,7 @@ def build(
         outputs="scanner_edges_reconciled, surplus_delegate_edges, a one-line notice when leftovers remain",
         critical="Gated on this build's NODE output, never its edge output; joins the per-file failure guard",
     )
+    phases.begin("Reconcile scanner-derived edges")
     # ------------------------------------------------------------------
     # scanner-edge reconciliation pass
     # ------------------------------------------------------------------
@@ -1400,6 +1457,7 @@ def build(
         logger.warning("surplus delegate-link count failed: %s", exc)
     # -- end TRANSITIONAL ----------------------------------------------
 
+    phases.begin("Reap orphaned workflow step rows")
     口 = AutoStep(step_num=14, name="Reap orphaned workflow step rows")
     # ------------------------------------------------------------------
     # Orphaned step-row reaping pass
@@ -1484,6 +1542,7 @@ def build(
     # cleared too: ``upsert_node_conn`` stamps a row it inserts, which would
     # otherwise let a file new to the index be skipped.
     # ------------------------------------------------------------------
+    phases.begin("Record annotation findings")
     hidden_annotation_files = (
         {f for f in stored_annotations.files if f.endswith((".js", ".jsx", ".ts", ".tsx"))}
         if js_scanning_unavailable
@@ -1532,6 +1591,7 @@ def build(
     if per_file_pass_failed:
         logger.warning("build: skipping the scanned-file mtime stamp — a per-file pass failed; the next build re-scans")
     else:
+        phases.begin("Stamp scanned-file mtimes")
         口 = AutoStep(step_num=16, name="Stamp scanned-file mtimes")
         file_mtimes_stamped = _stamp_scanned_file_mtimes(
             db_path, all_nodes, parsed=discovery.parse_records(parsed_locations)
@@ -1547,6 +1607,7 @@ def build(
     # Broken-link detection — flag nodes with dangling edges created by
     # file deletions or renames (ADR-013 Layer 2).
     # ------------------------------------------------------------------
+    phases.begin("Flag broken links")
     with db._connect(db_path) as conn:
         deleted_ids = db.deleted_node_ids_since_conn(conn, history_mark)
     broken_links_flagged = _flag_broken_links(
@@ -1562,6 +1623,7 @@ def build(
         purpose="Re-sync node_fts with the heading and content of the sections of the doc files this build parsed "
         "(every section on a full rescan), so they are discoverable via axiom_graph_search",
     )
+    phases.begin("Index doc sections into FTS")
     # ------------------------------------------------------------------
     # Doc section FTS indexing — make doc sections searchable
     # ------------------------------------------------------------------
@@ -1589,6 +1651,7 @@ def build(
         "walked Python tree (skip_dirs applied), so a plain third-party import never does.  Report-only: never "
         "fails a build",
     )
+    phases.begin("Report unresolved project imports")
     try:
         unresolved = _unresolved_project_imports(
             db_path, project_root, walked_code_files, parsed_locations, all_nodes, all_edges
@@ -1614,6 +1677,7 @@ def build(
         critical="Runs after every write to node_fts in this build.  One row count decides it, never a scan of the "
         "segments.  Never fails a build: an error becomes a warning and the next build tries again",
     )
+    phases.begin("Merge full-text segments when grown")
     fts_merged = False
     try:
         with db._connect(db_path) as conn:
@@ -1630,6 +1694,7 @@ def build(
         warnings.append(f"full-text segment merge failed (the next build retries): {exc}")
         logger.warning("full-text segment merge failed: %s", exc)
 
+    phases.end()
     elapsed = time.monotonic() - t0
     logger.info(
         "build: done (%.3fs, %d nodes written, %d skipped, %d edges, %d renamed, %d purged)",
@@ -2519,9 +2584,10 @@ def _reap_orphaned_step_nodes(
     and "this file declares no steps" is exactly what its scan says.
 
     Deletion goes through :func:`db.delete_node_by_id`, which cascades edges,
-    tags, FTS and non-preserved history, writes a preserved ``DELETED``
-    tombstone naming the reaper as the actor, and keeps inbound ``documents``
-    edges from surviving sources (flag-don't-drop).
+    tags and non-preserved history, writes a preserved ``DELETED`` tombstone
+    naming the reaper as the actor, and keeps inbound ``documents`` edges
+    from surviving sources (flag-don't-drop).  The reaped rows' ``node_fts``
+    entries are collected and removed in one bulk delete after the loop.
 
     Args:
         db_path: Path to the axiom-graph SQLite database.
@@ -2550,6 +2616,7 @@ def _reap_orphaned_step_nodes(
     try:
         with db._connect(db_path) as conn:
             stored_by_location = db.get_step_node_ids_by_location_conn(conn, walked_locations)
+            reaped_fts_ids: list[str] = []
             for location, stored_ids in stored_by_location.items():
                 intended = intended_by_location.get(location, set())
                 for node_id in sorted(stored_ids - intended):
@@ -2560,9 +2627,11 @@ def _reap_orphaned_step_nodes(
                             "actor": "build:reap-orphaned-steps",
                             "reason": "step marker no longer declared by the source file",
                         },
+                        fts_ids=reaped_fts_ids,
                     )
                     reaped += 1
                     logger.info("step reaper: removed orphaned step %s (%s)", node_id, location)
+            db.delete_fts_rows_conn(conn, reaped_fts_ids)
     except Exception as exc:
         warnings.append(f"orphaned step reaping failed: {exc}")
         logger.warning("orphaned step reaping error: %s", exc)
@@ -3034,10 +3103,17 @@ def _reconcile_doc_stamps(
         verified in full, sections whose text and vouched links only were
         verified, and raw DocJSON edits recorded.
     """
+    from axiom_graph.index.mark_clean import PairRecorder  # noqa: PLC0415
+
     verified: list[str] = []
     text_verified: list[str] = []
     raw: list[str] = []
-    for doc in [n for n in scanned_nodes if getattr(n, "subtype", None) == "docjson_doc"]:
+    # One recorder for every doc file: the files do not change during the
+    # build, so each linked source file is read and hashed once however many
+    # doc files link it.
+    docs = [n for n in scanned_nodes if getattr(n, "subtype", None) == "docjson_doc"]
+    recorder = PairRecorder(project_root) if docs else None
+    for doc in docs:
         try:
             sections = doc_stamps.load_section_dicts(project_root / doc.location)
             items = doc_stamps.section_inputs(scanned_nodes, sections, doc.id, stored_text, unchanged_ids=unchanged_ids)
@@ -3049,6 +3125,7 @@ def _reconcile_doc_stamps(
                 legacy_gate=legacy_gate,
                 mode=mode,
                 git_sha=git_sha,
+                pairs=recorder,
             )
         except Exception as exc:  # pragma: no cover -- the check never fails a scan
             logger.warning("doc stamp check failed for %s: %s", doc.location, exc)
@@ -3163,8 +3240,10 @@ def rescan_file_if_needed(db_path: Path, root: Path, node) -> bool:
             stored_text = doc_stamps.stored_section_texts(
                 conn, [n.id for n in scanned_nodes if getattr(n, "subtype", None) == "docjson_section"]
             )
+            fts_rows: list = []
             for n in scanned_nodes:
-                db.upsert_node_conn(conn, n, discovery_only=True)
+                db.upsert_node_conn(conn, n, discovery_only=True, fts_rows=fts_rows)
+            db.replace_fts_rows_conn(conn, fts_rows)
         _baseline_new_tests(db_path, scanned_nodes, existed, None, root)
         _reconcile_doc_stamps(
             db_path, root, scanned_nodes, stored_text, set(), legacy_gate=True, mode=None, git_sha=None

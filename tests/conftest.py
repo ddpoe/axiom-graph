@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import subprocess
 import time
@@ -12,6 +13,45 @@ import pytest
 from axiom_graph.index import db
 
 _GIT_BACKOFF_SECONDS = (0.2, 0.5)
+
+#: ``i/n`` (1-based): run only shard *i* of *n*. The public repo's CI sets it on
+#: each of the runners its Windows and macOS jobs are split across
+#: (``.github/workflows/public-ci.yml``).
+SHARD_ENV_VAR = "AXIOM_GRAPH_TEST_SHARD"
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Keep one shard of the selected tests when ``AXIOM_GRAPH_TEST_SHARD`` is ``i/n``.
+
+    Runs after marker and keyword selection, so the shards split the tests that
+    run. Shard *i* keeps every *n*-th test in node-id order, starting at the
+    *i*-th: the shards are disjoint, together they are the whole run, and each
+    holds about the same number of tests. Unset, nothing is deselected.
+
+    Args:
+        config: The pytest config, used to report the deselected tests.
+        items: The collected tests, narrowed in place.
+
+    Raises:
+        pytest.UsageError: The variable is set but is not ``i/n`` with
+            ``1 <= i <= n``.
+    """
+    spec = os.environ.get(SHARD_ENV_VAR, "").strip()
+    if not spec:
+        return
+    try:
+        index, count = (int(part) for part in spec.split("/"))
+    except ValueError:
+        raise pytest.UsageError(f"{SHARD_ENV_VAR} must be i/n, such as 2/3, not {spec!r}") from None
+    if not 1 <= index <= count:
+        raise pytest.UsageError(f"{SHARD_ENV_VAR}={spec!r}: the shard must be between 1 and {count}")
+    order = sorted(range(len(items)), key=lambda k: items[k].nodeid)
+    kept = {k for rank, k in enumerate(order) if rank % count == index - 1}
+    deselected = [item for k, item in enumerate(items) if k not in kept]
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = [item for k, item in enumerate(items) if k in kept]
 
 
 def _git(cwd: Path, *args: str) -> None:

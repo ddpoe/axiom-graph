@@ -39,7 +39,7 @@ transitive_tags = ["spec"]
 
 
 def _info(root: Path) -> str:
-    blocks = list(asyncio.run(mcp.call_tool("axiom_graph_info", {"project_root": str(root)})))
+    blocks = asyncio.run(mcp.call_tool("axiom_graph_info", {"project_root": str(root)})).content
     return blocks[0].text
 
 

@@ -68,6 +68,7 @@ from axiom_graph.index.status import CONTENT_UPDATED, DESC_UPDATED
 from axiom_graph.models import hash16
 
 if TYPE_CHECKING:
+    from axiom_graph.index.mark_clean import PairRecorder
     from axiom_graph.models import AxiomNode
 
 logger = logging.getLogger(__name__)
@@ -166,7 +167,9 @@ def linked_node_ids(section: dict) -> list[str]:
     return out
 
 
-def current_code_hashes(db_path: Path, root: Path, node_ids: list[str]) -> dict[str, str | None]:
+def current_code_hashes(
+    db_path: Path, root: Path, node_ids: list[str], *, pairs: "PairRecorder | None" = None
+) -> dict[str, str | None]:
     """Return the current code hash of every indexed code node among *node_ids*.
 
     DocJSON targets (sections, docs) and ids the index does not hold are
@@ -179,12 +182,18 @@ def current_code_hashes(db_path: Path, root: Path, node_ids: list[str]) -> dict[
     would read stale in any freshly built index (a clone, CI).  One query
     loads the nodes and each file is parsed
     once, however many of its nodes are asked for, so a caller batches every
-    section it stamps or classifies into one call.
+    section it stamps or classifies into one call.  A caller checking many
+    files passes one *pairs* recorder to every call: each linked file is
+    then parsed once across all of them (the files do not change while it
+    lives, e.g. during one build).
 
     Args:
         db_path: Path to the axiom-graph DB.
         root: Project root.
         node_ids: Candidate target ids.
+        pairs: Optional :class:`~axiom_graph.index.mark_clean.PairRecorder`
+            whose per-file parses are reused and extended.  ``None`` parses
+            each file here.
 
     Returns:
         ``{node_id: code_hash}`` for the code targets, in *node_ids* order.
@@ -194,8 +203,19 @@ def current_code_hashes(db_path: Path, root: Path, node_ids: list[str]) -> dict[
     ids = list(dict.fromkeys(node_ids))
     if not ids:
         return {}
+    shared: dict[str, dict[str, tuple[str | None, str | None]]] = {}
     with db._connect(db_path) as conn:
         nodes = db.get_nodes_conn(conn, ids)
+        if pairs is not None:
+            code_locations = {
+                n.location for n in nodes.values() if n.location and (n.subtype or "") not in _DOCJSON_SUBTYPES
+            }
+            for location in sorted(code_locations):
+                try:
+                    shared[location] = pairs.file_hashes(conn, location)
+                except Exception:  # pragma: no cover -- unreadable target file
+                    logger.debug("doc stamps: could not hash %s", location, exc_info=True)
+                    shared[location] = {}
     by_location: dict[str, list] = {}
     for nid in ids:
         node = nodes.get(nid)
@@ -205,7 +225,9 @@ def current_code_hashes(db_path: Path, root: Path, node_ids: list[str]) -> dict[
     found: dict[str, str | None] = {}
     for location, group in by_location.items():
         current: dict[str, tuple[str | None, str | None]] = {}
-        if location:
+        if location in shared:
+            current = shared[location]
+        elif location:
             try:
                 current = current_node_hashes_for_file(root / location, group, root)
             except Exception:  # pragma: no cover -- unreadable target file
@@ -440,6 +462,7 @@ def reconcile_sections(
     legacy_gate: bool = True,
     mode: str | None = None,
     git_sha: str | None = None,
+    pairs: "PairRecorder | None" = None,
 ) -> ReconcileResult:
     """Classify indexed sections and apply the verdicts.
 
@@ -474,6 +497,11 @@ def reconcile_sections(
         legacy_gate: See :func:`classify_section`.
         mode: ``"warn"`` / ``"off"``; read from config when ``None``.
         git_sha: HEAD sha recorded on history rows, when known.
+        pairs: Optional :class:`~axiom_graph.index.mark_clean.PairRecorder`
+            shared by every call of one operation (a build passes one for
+            all its doc files), so each linked file is read and hashed
+            once for the linked-code hashes and the verifications alike.
+            ``None`` uses a fresh recorder for this call.
 
     Returns:
         :class:`ReconcileResult`.
@@ -489,7 +517,7 @@ def reconcile_sections(
     result = ReconcileResult()
     if not items:
         return result
-    recorder = PairRecorder(root)
+    recorder = pairs if pairs is not None else PairRecorder(root)
     mode = mode or raw_edit_mode(root)
     new_verified: list[str] = []
     partial: list[tuple[SectionInput, frozenset[str], frozenset[str]]] = []
@@ -519,37 +547,40 @@ def reconcile_sections(
         for item, ok, drift in zip(items, valid, drifted)
     ]
     wanted = [nid for targets in item_targets for nid in targets]
-    all_hashes = current_code_hashes(db_path, root, wanted) if wanted else {}
-    for item, targets, drift in zip(items, item_targets, drifted):
-        hashes = {nid: all_hashes[nid] for nid in targets if nid in all_hashes}
-        decided = classify_section(
-            item.section,
-            text_changed=item.text_changed,
-            legacy_gate=legacy_gate,
-            current_hashes=hashes,
-            own_drifted=drift,
-        )
-        verdict = decided.verdict
-        nid = item.node.id
-        if verdict == VERDICT_TOOL_WRITE:
-            if item.is_new:
-                new_verified.append(nid)
-            else:
-                mark_node_clean(
-                    db_path,
-                    root,
-                    item.node,
-                    reason="tool-write stamp matches the linked code",
-                    verified_by=VERIFIED_BY_TOOL_STAMP,
-                    verification_op=VERIFICATION_OP_TOOL_STAMP,
-                    pairs=recorder,
-                )
-                result.verified.append(nid)
-        elif verdict == VERDICT_TOOL_WRITE_PARTIAL:
-            partial.append((item, decided.vouched, frozenset(hashes)))
-        elif verdict == VERDICT_RAW_EDIT and mode != RAW_EDITS_OFF:
-            section_hash = section_stamp_hash(item.section)
-            with db._connect(db_path) as conn:
+    all_hashes = current_code_hashes(db_path, root, wanted, pairs=recorder) if wanted else {}
+    # One connection for every verdict the loop applies: the verifications
+    # and raw-edit rows of one doc file share it.
+    with db._connect(db_path) as conn:
+        for item, targets, drift in zip(items, item_targets, drifted):
+            hashes = {nid: all_hashes[nid] for nid in targets if nid in all_hashes}
+            decided = classify_section(
+                item.section,
+                text_changed=item.text_changed,
+                legacy_gate=legacy_gate,
+                current_hashes=hashes,
+                own_drifted=drift,
+            )
+            verdict = decided.verdict
+            nid = item.node.id
+            if verdict == VERDICT_TOOL_WRITE:
+                if item.is_new:
+                    new_verified.append(nid)
+                else:
+                    mark_node_clean(
+                        db_path,
+                        root,
+                        item.node,
+                        reason="tool-write stamp matches the linked code",
+                        verified_by=VERIFIED_BY_TOOL_STAMP,
+                        verification_op=VERIFICATION_OP_TOOL_STAMP,
+                        pairs=recorder,
+                        conn=conn,
+                    )
+                    result.verified.append(nid)
+            elif verdict == VERDICT_TOOL_WRITE_PARTIAL:
+                partial.append((item, decided.vouched, frozenset(hashes)))
+            elif verdict == VERDICT_RAW_EDIT and mode != RAW_EDITS_OFF:
+                section_hash = section_stamp_hash(item.section)
                 if _raw_edit_recorded(conn, nid, section_hash):
                     continue
                 conn.execute(
@@ -570,7 +601,7 @@ def reconcile_sections(
                         ),
                     ),
                 )
-            result.raw_edits.append(nid)
+                result.raw_edits.append(nid)
     if new_verified:
         with db._connect(db_path) as conn:
             result.verified.extend(
@@ -726,8 +757,14 @@ def adopt_drifted_stamps(
     口 = Step(
         step_num=2,
         name="Adopt file by file",
-        purpose="Each holding file is read once and its valid-stamped drifted sections reconciled together",
+        purpose="Each holding file is read once and its valid-stamped drifted sections reconciled together; one "
+        "PairRecorder serves every file, so a code file linked from many doc files is parsed once",
     )
+    # The files do not change during the sweep, so each linked source file is
+    # read and hashed once however many doc files link it.
+    from axiom_graph.index.mark_clean import PairRecorder as _PairRecorder  # noqa: PLC0415
+
+    recorder = _PairRecorder(root)
     for location, ids in by_location.items():
         口 = Step(
             step_num=2.1,
@@ -747,7 +784,9 @@ def adopt_drifted_stamps(
             continue
         # Valid stamps only, so no raw-edit verdict can arise: the mode is
         # passed rather than read from the config once per file.
-        res = reconcile_sections(db_path, root, items, file_path=location, mode=RAW_EDITS_WARN, git_sha=git_sha)
+        res = reconcile_sections(
+            db_path, root, items, file_path=location, mode=RAW_EDITS_WARN, git_sha=git_sha, pairs=recorder
+        )
         result.verified.extend(res.verified)
         result.text_verified.extend(res.text_verified)
     logger.debug(

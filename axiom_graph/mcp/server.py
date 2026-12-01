@@ -1,4 +1,4 @@
-"""axiom-graph MCP server -- FastMCP wrapper around the axiom-graph index.
+"""axiom-graph MCP server -- MCPServer wrapper around the axiom-graph index.
 
 Tool implementations live in domain-specific sub-modules, grouped by concern:
     axiom_graph.query.mcp_tools       -- read-only index query tools
@@ -7,7 +7,7 @@ Tool implementations live in domain-specific sub-modules, grouped by concern:
     axiom_graph.workflows.mcp_tools   -- workflow/task envelope inspection tools
 
 This file contains only:
-    - The FastMCP app instance, with the connect-time instructions block
+    - The MCPServer app instance, with the connect-time instructions block
       built by ``axiom_graph.mcp.instructions``
     - Tool registration (``@_tool()`` wrappers; results are plain text)
     - ``axiom_graph_guide``, which returns that block plus one line per tool
@@ -16,7 +16,7 @@ This file contains only:
 Each registration is a thin ``functools.wraps``-style passthrough to the
 matching ``<domain>.mcp_tools`` function, decorated with ``_timed_tool``.
 The MCP-client-visible docstrings live on the registered wrappers
-themselves (FastMCP reads them at registration time).  Wrappers without
+themselves (MCPServer reads them at registration time).  Wrappers without
 ``@_copy_doc`` carry their own copy of the implementation docstring; keep
 the two in step, the first line above all, since the guide quotes it.
 
@@ -28,13 +28,10 @@ from __future__ import annotations
 
 import functools
 import logging
-import logging.handlers
-import os
-import sys
-from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
+from axiom_graph import __version__
 from axiom_graph.mcp.instructions import build_guide, build_instructions
 
 
@@ -43,7 +40,7 @@ def _copy_doc(impl):
 
     Unlike :func:`functools.wraps`, this does NOT set ``__wrapped__`` --
     so :mod:`inspect.signature` continues to introspect the wrapper's
-    signature, not the impl's.  FastMCP reads the registered wrapper's
+    signature, not the impl's.  MCPServer reads the registered wrapper's
     signature to build each tool's parameter schema, so the wrapper stays
     the authority on what the tool accepts while the impl supplies the
     documentation.
@@ -59,9 +56,11 @@ def _copy_doc(impl):
 
 logger = logging.getLogger(__name__)
 
-mcp = FastMCP("axiom-graph", instructions=build_instructions())
+# ``version`` is what the ``initialize`` reply reports as ``serverInfo.version``;
+# left unset it would be empty, so a client could not tell which axiom-graph answered.
+mcp = MCPServer("axiom-graph", version=__version__, instructions=build_instructions())
 
-# Every tool returns plain text.  FastMCP's default (``structured_output=None``)
+# Every tool returns plain text.  MCPServer's default (``structured_output=None``)
 # infers a ``{"result": str}`` output schema for a ``str`` return and sends the
 # result a second time as ``structuredContent``.  Clients that display that copy
 # show it JSON-escaped, so text an agent copies from one result no longer
@@ -137,7 +136,7 @@ from axiom_graph.project.mcp_tools import (  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Register tools with FastMCP
+# Register tools with MCPServer
 #
 # Each tool is wrapped with @_tool() and @_timed_tool. The implementation
 # lives in the sub-module; the wrapper here just delegates. @_copy_doc copies
@@ -1483,6 +1482,7 @@ def axiom_graph_guide() -> str:
 from axiom_graph.mcp._helpers import (  # noqa: E402, F811
     _timed_tool,
 )
+from axiom_graph.mcp.log_setup import configure_mcp_logging  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -1501,26 +1501,12 @@ def run() -> None:
             WARNING, ERROR).
         AXIOM_GRAPH_LOG_FILE: If set, also log to this file via a
             RotatingFileHandler (5 MB per file, 2 backups = 15 MB max).
+
+    The setup and its line format (which carries the pid) are shared with
+    the ``axiom_graph.mcp_server`` shim: see
+    :func:`axiom_graph.mcp.log_setup.configure_mcp_logging`.
     """
-    level_name = os.environ.get("AXIOM_GRAPH_LOG_LEVEL", "INFO").upper()
-    level = getattr(logging, level_name, logging.INFO)
-    fmt = "%(asctime)s %(name)s %(levelname)s %(message)s"
-    logging.basicConfig(
-        stream=sys.stderr,
-        level=level,
-        format=fmt,
-    )
-    log_file = os.environ.get("AXIOM_GRAPH_LOG_FILE")
-    if log_file:
-        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.handlers.RotatingFileHandler(
-            log_file,
-            maxBytes=5 * 1024 * 1024,
-            backupCount=2,
-        )
-        file_handler.setLevel(level)
-        file_handler.setFormatter(logging.Formatter(fmt))
-        logging.getLogger().addHandler(file_handler)
+    configure_mcp_logging()
     mcp.run(transport="stdio")
 
 

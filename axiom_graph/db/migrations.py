@@ -306,16 +306,17 @@ def _migrate_v1_legacy_to_envelope(conn: sqlite3.Connection) -> None:
     )
 
     # 4. FTS resync for the migrated sections (content is now canonical on
-    #    the nodes row).
+    #    the nodes row), in one bulk replace: a per-id node_fts delete is a
+    #    full scan of the FTS table.
+    fts_rows = []
     for sec_id in section_ids:
         node_row = conn.execute("SELECT level_1, level_2 FROM nodes WHERE id = ?", (sec_id,)).fetchone()
         if node_row is None:
             continue
-        conn.execute("DELETE FROM node_fts WHERE id = ?", (sec_id,))
-        conn.execute(
-            "INSERT INTO node_fts (id, level_1, level_2) VALUES (?, ?, ?)",
-            (sec_id, node_row["level_1"] or "", node_row["level_2"] or ""),
-        )
+        fts_rows.append((sec_id, node_row["level_1"] or "", node_row["level_2"] or ""))
+    from axiom_graph.db.nodes import replace_fts_rows_conn
+
+    replace_fts_rows_conn(conn, fts_rows)
 
     # 5. Drop the legacy table.
     conn.execute("DROP TABLE IF EXISTS doc_sections")
